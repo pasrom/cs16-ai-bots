@@ -118,7 +118,7 @@ class Commander:
             self.labels = label_sites(event)
             self.current = {"site": "no order", "planted": False}
             self.set_order(0)
-            if self.requests >= self.args.max_requests:
+            if self.args.max_requests and self.requests >= self.args.max_requests:
                 self.say("request budget used up, bots decide")
                 return
             if not any(b["team"] == "T" for b in event["bots"]):
@@ -185,7 +185,7 @@ def main():
     ap.add_argument("--seconds", type=float, default=0, help="stop after this time, 0 runs until quit")
     ap.add_argument("--model", default="claude-haiku-5-5")
     ap.add_argument("--timeout", type=float, default=20, help="seconds to wait for an answer")
-    ap.add_argument("--max-requests", type=int, default=20, help="LLM requests per run")
+    ap.add_argument("--max-requests", type=int, default=0, help="LLM requests per run, 0 is unlimited")
     Commander(ap.parse_args()).run()
 
 

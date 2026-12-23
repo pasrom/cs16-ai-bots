@@ -51,7 +51,7 @@ Sources live in `third_party/`, build output in `build/`, the playable tree in
 `commander.py` starts a match and asks an LLM for a site at every round start.
 It calls the `claude` CLI (default model `claude-haiku-5-5`) with the map, score,
 money and earlier results, and sends the order through rcon on localhost. If the
-answer fails or `--max-requests` is reached, the bots decide on their own.
+answer fails or an optional `--max-requests` is reached, the bots decide on their own.
 
     python3 commander.py --seconds 95 --max-requests 5   # bots only, no window
     python3 commander.py --play --port 27015             # join the match
