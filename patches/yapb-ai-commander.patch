@@ -12,10 +12,10 @@ index 5544e5f..0ea2b5f 100644
    "src/cvars.cpp"
 diff --git a/inc/commander.h b/inc/commander.h
 new file mode 100644
-index 0000000..3b3a94e
+index 0000000..e32d1c6
 --- /dev/null
 +++ b/inc/commander.h
-@@ -0,0 +1,82 @@
+@@ -0,0 +1,84 @@
 +//
 +// External tactical commander: publishes round events as json lines on the
 +// server console and applies team orders received through console variables.
@@ -47,6 +47,8 @@ index 0000000..3b3a94e
 +  float defence_time_ {};
 +  float buy_hold_until_ {};
 +  bool bomb_was_planted_ {};
++  float round_seen_time_ {}; // when this round was first seen
++  int frames_ {}; // server frames this round, tells whether the machine keeps up
 +  uint32_t entered_mask_ {}; // terrorists already reported at a site this round
 +  uint32_t contact_mask_[kMaxSites] {}; // terrorists seen by counter-terrorists near a site this round
 +
@@ -325,10 +327,10 @@ index 016f01a..dccf38a 100644
  
 diff --git a/src/commander.cpp b/src/commander.cpp
 new file mode 100644
-index 0000000..cea950e
+index 0000000..23bb73a
 --- /dev/null
 +++ b/src/commander.cpp
-@@ -0,0 +1,362 @@
+@@ -0,0 +1,366 @@
 +//
 +// External tactical commander, see commander.h
 +//
@@ -559,7 +561,8 @@ index 0000000..cea950e
 +      ++near[site];
 +    }
 +  }
-+  Emit (ystl::strings.format ("{\"event\":\"defence\",\"alive\":%d,\"near\":[%d,%d]}", alive, near[0], near[1]));
++  Emit (ystl::strings.format ("{\"event\":\"defence\",\"alive\":%d,\"near\":[%d,%d],\"fps\":%d}", alive, near[0], near[1],
++    static_cast<int> (static_cast<float> (frames_) / ystl::max (game.Time () - round_seen_time_, 1.0f))));
 +}
 +
 +void Commander::EmitSnapshot (ystl::StringRef event) const {
@@ -642,6 +645,8 @@ index 0000000..cea950e
 +    defence_time_ = round_start + kDefenceDelay;
 +    buy_hold_until_ = game.Time () + kBuyHoldTime;
 +    entered_mask_ = 0;
++    frames_ = 0;
++    round_seen_time_ = game.Time ();
 +    ystl::fill (contact_mask_, 0u);
 +    bomb_was_planted_ = false;
 +
@@ -655,6 +660,7 @@ index 0000000..cea950e
 +  if (!cv_ai_events) {
 +    return;
 +  }
++  ++frames_;
 +
 +  if (snapshot_time_ > 0.0f && snapshot_time_ <= game.Time ()) {
 +    snapshot_time_ = 0.0f;
@@ -759,10 +765,10 @@ index c2b24aa..491926f 100644
  
    // path finding behavior depending on map type
 diff --git a/src/tasks.cpp b/src/tasks.cpp
-index 2222fca..e5fb6b0 100644
+index 2222fca..9352cd9 100644
 --- a/src/tasks.cpp
 +++ b/src/tasks.cpp
-@@ -341,6 +341,27 @@ void Bot::CompleteTask () {
+@@ -341,6 +341,31 @@ void Bot::CompleteTask () {
    ClearSearchNodes ();
  }
  
@@ -781,16 +787,20 @@ index 2222fca..e5fb6b0 100644
 +  ClearTask (TaskId::Camp);
 +  ClearTask (TaskId::MoveTo);
 +
++  // a fight on top of the stack must not lead back to the old goal
++  if (auto *normal = tasks_.Find (TaskId::Normal); normal) {
++    normal->data = kInvalidNodeIndex;
++  }
++
 +  if (GetTaskId () == TaskId::Normal) {
 +    ClearSearchNodes ();
-+    Task ()->data = kInvalidNodeIndex;
 +  }
 +}
 +
  void Bot::TaskNormal () {
    aim_flags_ |= AimFlags::Nav;
  
-@@ -437,7 +458,7 @@ void Bot::TaskNormal () {
+@@ -437,7 +462,7 @@ void Bot::TaskNormal () {
      }
  
      // reached node is a camp node
@@ -799,7 +809,7 @@ index 2222fca..e5fb6b0 100644
        const bool allowed_camp_weapon =
          HasPrimaryWeapon () || HasShield () || (HasSecondaryWeapon () && !HasPrimaryWeapon () && num_friends_left_ > game.MaxClients () / 6);
  
-@@ -582,7 +603,7 @@ void Bot::TaskNormal () {
+@@ -582,7 +607,7 @@ void Bot::TaskNormal () {
      // remember index
      Task ()->data = dest_index;
  
@@ -808,7 +818,7 @@ index 2222fca..e5fb6b0 100644
  
      // override with fast path
      if (game.MapIs (MapFlags::Demolition) && game_state.IsBombPlanted ()) {
-@@ -602,7 +623,11 @@ void Bot::TaskNormal () {
+@@ -602,7 +627,11 @@ void Bot::TaskNormal () {
    }
    const float shift_speed = GetShiftSpeed ();
  

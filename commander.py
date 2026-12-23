@@ -8,6 +8,7 @@ Without a plan the bots decide on their own.
 """
 import argparse
 import json
+import os
 import random
 import re
 import secrets
@@ -183,6 +184,7 @@ class Commander:
         source = self.sources[team]
         bots = sum(p["team"] == team and not p["human"] for p in players)
         started = time.monotonic()
+        map_name = self.map
         reason = ""
         try:
             if source == "llm" and self.history:
@@ -200,7 +202,7 @@ class Commander:
             self.say(f"{team} no plan, {type(error).__name__}: {str(error)[:120]}")
             return
         with self.lock:
-            if self.round > round_number:
+            if self.round > round_number or self.map != map_name or (self.round == round_number and not self.current):
                 print(f"{team} plan for round {round_number} came too late", flush=True)
                 return
             self.pending[team] = plan
@@ -262,7 +264,7 @@ class Commander:
             bots = {t: sum(p["team"] == t and not p["human"] for p in players) for t in ("T", "CT")}
             self.current = {"plan": {"T": None, "CT": None}, "text": {"T": "no order", "CT": "no order"},
                             "bots": bots, "attacked": "", "target": "", "planted": False, "contacts": {},
-                            "focus": 0, "near": None, "fake_over": False, "rifles": {}, "started": time.monotonic()}
+                            "focus": 0, "near": None, "fps": 0, "fake_over": False, "rifles": {}, "started": time.monotonic()}
             for team in ("T", "CT"):
                 led = self.sources[team] != "none" and len(self.labels) == 2 and bots[team]
                 if not led:
@@ -297,7 +299,7 @@ class Commander:
     def record(self, r):
         if self.args.record:
             row = {"map": self.map, "round": self.round, "sources": self.sources, "plan": r["plan"],
-                   "winner": r["winner"], "how": r["how"], "planted": r["planted"], "attacked": r["attacked"], "near": r["near"],
+                   "winner": r["winner"], "how": r["how"], "planted": r["planted"], "attacked": r["attacked"], "near": r["near"], "fps": r["fps"],
                    "target": r["target"], "alive": r["alive"], "bots": r["bots"], "rifles": r["rifles"],
                    "seconds": r["seconds"], "speed": self.args.speed, "tag": self.args.tag}
             with open(self.args.record, "a") as out:
@@ -315,6 +317,7 @@ class Commander:
             self.say(f"{event['team']} loadout: {event['primaries']} of {event['alive']} with primary weapon, money left {event['money']}")
         elif self.current and kind == "defence":
             self.current["near"] = event["near"]
+            self.current["fps"] = event["fps"]
             near = ", ".join(f"{n} near {self.labels[i]}" for i, n in enumerate(event["near"], 1) if i in self.labels)
             self.say(f"CT defence at 20s: {near}, {event['alive']} alive")
         elif self.current and kind == "contact":
@@ -372,11 +375,15 @@ class Commander:
             mode = ["-windowed", "-width", "1600", "-height", "900", "-console", "+yb_quota", "9"]
         else:
             mode = ["-dedicated", "-nowriteconfig", "+yb_quota", "10", "+mp_roundtime", "2",
-                    "-sys_ticrate", str(100 * a.speed), "+sys_timescale", str(a.speed)]
+                    "-sys_ticrate", str(100 * a.speed), "+sys_timescale", str(a.speed),
+                    # bots do not count as players, the server would run at 20 frames per second
+                    "+sv_hibernate_when_empty", "0"]
         return common + mode + ["+map", a.map]
 
     def run(self):
-        game = subprocess.Popen(self.command_line(), cwd=ROOT / ("play" if self.args.play else "run"),
+        # without a window there is no reason for an icon in the Dock
+        hidden = {} if self.args.play else {"SDL_VIDEODRIVER": "dummy", "SDL_MAC_BACKGROUND_APP": "1"}
+        game = subprocess.Popen(self.command_line(), env={**os.environ, **hidden}, cwd=ROOT / ("play" if self.args.play else "run"),
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 text=True, errors="replace", bufsize=1)
         try:
