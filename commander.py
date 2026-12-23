@@ -264,7 +264,7 @@ class Commander:
             bots = {t: sum(p["team"] == t and not p["human"] for p in players) for t in ("T", "CT")}
             self.current = {"plan": {"T": None, "CT": None}, "text": {"T": "no order", "CT": "no order"},
                             "bots": bots, "attacked": "", "target": "", "planted": False, "contacts": {},
-                            "focus": 0, "near": None, "fps": 0, "fake_over": False, "rifles": {}, "started": time.monotonic()}
+                            "focus": 0, "near": None, "fps": 0, "detail": [], "fake_over": False, "rifles": {}, "started": time.monotonic()}
             for team in ("T", "CT"):
                 led = self.sources[team] != "none" and len(self.labels) == 2 and bots[team]
                 if not led:
@@ -299,7 +299,7 @@ class Commander:
     def record(self, r):
         if self.args.record:
             row = {"map": self.map, "round": self.round, "sources": self.sources, "plan": r["plan"],
-                   "winner": r["winner"], "how": r["how"], "planted": r["planted"], "attacked": r["attacked"], "near": r["near"], "fps": r["fps"],
+                   "winner": r["winner"], "how": r["how"], "planted": r["planted"], "attacked": r["attacked"], "near": r["near"], "fps": r["fps"], "detail": r["detail"],
                    "target": r["target"], "alive": r["alive"], "bots": r["bots"], "rifles": r["rifles"],
                    "seconds": r["seconds"], "speed": self.args.speed, "tag": self.args.tag}
             with open(self.args.record, "a") as out:
@@ -318,6 +318,7 @@ class Commander:
         elif self.current and kind == "defence":
             self.current["near"] = event["near"]
             self.current["fps"] = event["fps"]
+            self.current["detail"] = event["bots"]
             near = ", ".join(f"{n} near {self.labels[i]}" for i, n in enumerate(event["near"], 1) if i in self.labels)
             self.say(f"CT defence at 20s: {near}, {event['alive']} alive")
         elif self.current and kind == "contact":

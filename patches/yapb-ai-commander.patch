@@ -327,10 +327,10 @@ index 016f01a..dccf38a 100644
  
 diff --git a/src/commander.cpp b/src/commander.cpp
 new file mode 100644
-index 0000000..23bb73a
+index 0000000..0ceb3b3
 --- /dev/null
 +++ b/src/commander.cpp
-@@ -0,0 +1,366 @@
+@@ -0,0 +1,372 @@
 +//
 +// External tactical commander, see commander.h
 +//
@@ -547,22 +547,28 @@ index 0000000..23bb73a
 +}
 +
 +void Commander::EmitDefence () const {
++  ystl::String detail {}; // per bot: ordered site, distance to it, current task, distance of its goal
 +  int near[kMaxSites] {};
 +  int alive = 0;
 +
-+  for (const auto &bot : bots) {
++  for (auto &bot : bots) {
 +    if (!bot.is_alive_ || bot.team_ != Team::CT) {
 +      continue;
 +    }
 +    ++alive;
 +    const int site = NearestSite (bot.pev->origin);
++    const int order = GetOrder (&bot);
++    const int goal = bot.Task ()->data;
++    detail.appendf ("%s[%d,%d,%d,%d]", alive > 1 ? "," : "", order,
++      order > 0 ? static_cast<int> (sites_[order - 1].distance (bot.pev->origin)) : -1, static_cast<int> (bot.GetTaskId ()),
++      order > 0 && graph.Exists (goal) ? static_cast<int> (sites_[order - 1].distance (graph[goal].origin)) : -1);
 +
 +    if (site >= 0 && sites_[site].distance_sq (bot.pev->origin) < ystl::sqrf (kDefenceRadius)) {
 +      ++near[site];
 +    }
 +  }
-+  Emit (ystl::strings.format ("{\"event\":\"defence\",\"alive\":%d,\"near\":[%d,%d],\"fps\":%d}", alive, near[0], near[1],
-+    static_cast<int> (static_cast<float> (frames_) / ystl::max (game.Time () - round_seen_time_, 1.0f))));
++  Emit (ystl::strings.format ("{\"event\":\"defence\",\"alive\":%d,\"near\":[%d,%d],\"fps\":%d,\"bots\":[%s]}", alive, near[0], near[1],
++    static_cast<int> (static_cast<float> (frames_) / ystl::max (game.Time () - round_seen_time_, 1.0f)), detail.chars ()));
 +}
 +
 +void Commander::EmitSnapshot (ystl::StringRef event) const {
@@ -725,7 +731,7 @@ index 8a5ac02..d97dbb1 100644
    }
    else {
 diff --git a/src/navigate.cpp b/src/navigate.cpp
-index c2b24aa..491926f 100644
+index c2b24aa..3036b25 100644
 --- a/src/navigate.cpp
 +++ b/src/navigate.cpp
 @@ -50,11 +50,35 @@ int Bot::FindBestGoal () {
@@ -764,8 +770,17 @@ index c2b24aa..491926f 100644
    }
  
    // path finding behavior depending on map type
+@@ -764,7 +788,7 @@ void Bot::DoPlayerAvoidance (const ystl::Vector &) {
+   if (IsStuckState ()) {
+     auto other = bots[avoid_.hindrance];
+ 
+-    if (other != nullptr && !other->IsStuckState () && avoid_.goal_copy_timer.elapsed ()) {
++    if (other != nullptr && !other->IsStuckState () && commander.GetOrder (this) == commander.GetOrder (other) && avoid_.goal_copy_timer.elapsed ()) {
+       Task ()->data = other->Task ()->data;
+       prev_goal_index_ = other->prev_goal_index_;
+       chosen_goal_index_ = other->chosen_goal_index_;
 diff --git a/src/tasks.cpp b/src/tasks.cpp
-index 2222fca..9352cd9 100644
+index 2222fca..ff92145 100644
 --- a/src/tasks.cpp
 +++ b/src/tasks.cpp
 @@ -341,6 +341,31 @@ void Bot::CompleteTask () {
@@ -809,16 +824,18 @@ index 2222fca..9352cd9 100644
        const bool allowed_camp_weapon =
          HasPrimaryWeapon () || HasShield () || (HasSecondaryWeapon () && !HasPrimaryWeapon () && num_friends_left_ > game.MaxClients () / 6);
  
-@@ -582,7 +607,7 @@ void Bot::TaskNormal () {
+@@ -582,7 +607,9 @@ void Bot::TaskNormal () {
      // remember index
      Task ()->data = dest_index;
  
 -    auto pst = path_type_;
-+    auto pst = commander.IsRushing (team_) ? FindPathType::Fast : path_type_;
++    // ordered defenders have to be in place before the attack, detours are for later
++    const bool direct = commander.IsRushing (team_) || (team_ == Team::CT && commander.GetOrder (this) != 0);
++    auto pst = direct ? FindPathType::Fast : path_type_;
  
      // override with fast path
      if (game.MapIs (MapFlags::Demolition) && game_state.IsBombPlanted ()) {
-@@ -602,7 +627,11 @@ void Bot::TaskNormal () {
+@@ -602,7 +629,11 @@ void Bot::TaskNormal () {
    }
    const float shift_speed = GetShiftSpeed ();
  
