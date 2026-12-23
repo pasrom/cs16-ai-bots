@@ -1,0 +1,95 @@
+diff --git a/regamedll/dlls/game.cpp b/regamedll/dlls/game.cpp
+index 7f3e810..96015a7 100644
+--- a/regamedll/dlls/game.cpp
++++ b/regamedll/dlls/game.cpp
+@@ -25,6 +25,7 @@ cvar_t friendlyfire          = { "mp_friendlyfire", "0", FCVAR_SERVER, 0.0f, nul
+ cvar_t infiniteAmmo          = { "mp_infinite_ammo", "0", FCVAR_SERVER, 0.0f, nullptr };
+ cvar_t infiniteGrenades      = { "mp_infinite_grenades", "0", FCVAR_SERVER, 0.0f, nullptr };
+ cvar_t allowmonsters         = { "mp_allowmonsters", "0", FCVAR_SERVER, 0.0f, nullptr };
++cvar_t show_damage           = { "mp_show_damage", "0", 0, 0.0f, nullptr };
+ cvar_t roundtime             = { "mp_roundtime", "5", FCVAR_SERVER, 0.0f, nullptr };
+ cvar_t buytime               = { "mp_buytime", "1.5", FCVAR_SERVER, 0.0f, nullptr };
+ cvar_t freezetime            = { "mp_freezetime", "6", FCVAR_SERVER, 0.0f, nullptr };
+@@ -292,6 +293,7 @@ void EXT_FUNC GameDLLInit()
+ 	CVAR_REGISTER(&allowmonsters);
+ #endif
+ 
++	CVAR_REGISTER(&show_damage);
+ 	CVAR_REGISTER(&roundtime);
+ 	CVAR_REGISTER(&buytime);
+ 	CVAR_REGISTER(&freezetime);
+diff --git a/regamedll/dlls/game.h b/regamedll/dlls/game.h
+index 32e6ae0..02e2c60 100644
+--- a/regamedll/dlls/game.h
++++ b/regamedll/dlls/game.h
+@@ -63,6 +63,7 @@ extern cvar_t friendlyfire;
+ extern cvar_t infiniteAmmo;
+ extern cvar_t infiniteGrenades;
+ extern cvar_t allowmonsters;
++extern cvar_t show_damage;
+ extern cvar_t roundtime;
+ extern cvar_t buytime;
+ extern cvar_t freezetime;
+diff --git a/regamedll/dlls/player.cpp b/regamedll/dlls/player.cpp
+index d34b74b..fadecff 100644
+--- a/regamedll/dlls/player.cpp
++++ b/regamedll/dlls/player.cpp
+@@ -899,6 +899,40 @@ void LogAttack(CBasePlayer *pAttacker, CBasePlayer *pVictim, int teamAttack, int
+ 	}
+ }
+ 
++// Shows a damage number next to the crosshair of a human player
++static void ShowDamageNumber(CBasePlayer *pPlayer, int iDamage, bool bReceived)
++{
++	if (!pPlayer || !pPlayer->IsPlayer() || (pPlayer->pev->flags & FL_FAKECLIENT))
++		return;
++
++	hudtextparms_t params = {};
++	params.x = bReceived ? 0.55f : 0.42f;
++	params.y = 0.48f;
++	params.r1 = params.r2 = bReceived ? 255 : 0;
++	params.g1 = params.g2 = bReceived ? 40 : 140;
++	params.b1 = params.b2 = bReceived ? 40 : 255;
++	params.a1 = params.a2 = 255;
++	params.fadeinTime = 0.0f;
++	params.fadeoutTime = 0.3f;
++	params.holdTime = 1.5f;
++	params.channel = bReceived ? 3 : 4;
++
++	char text[16];
++	Q_snprintf(text, sizeof(text), bReceived ? "-%d" : "%d", iDamage);
++	UTIL_HudMessage(pPlayer, params, text);
++}
++
++static void ShowDamage(CBasePlayer *pVictim, CBasePlayer *pAttacker, int iDamage)
++{
++	if (show_damage.value == 0.0f || iDamage <= 0)
++		return;
++
++	ShowDamageNumber(pVictim, iDamage, true);
++
++	if (pAttacker != pVictim)
++		ShowDamageNumber(pAttacker, iDamage, false);
++}
++
+ LINK_HOOK_CLASS_CHAIN(BOOL, CBasePlayer, TakeDamage, (entvars_t *pevInflictor, entvars_t *pevAttacker, float flDamage, int bitsDamageType), pevInflictor, pevAttacker, flDamage, bitsDamageType)
+ 
+ // Take some damage.
+@@ -1049,6 +1083,8 @@ BOOL EXT_FUNC CBasePlayer::__API_HOOK(TakeDamage)(entvars_t *pevInflictor, entva
+ 
+ 		if (bTookDamage)
+ 		{
++			ShowDamage(this, pAttack, int(flDamage));
++
+ 			if (TheBots)
+ 			{
+ 				TheBots->OnEvent(EVENT_PLAYER_TOOK_DAMAGE, this, pAttack);
+@@ -1307,6 +1343,8 @@ BOOL EXT_FUNC CBasePlayer::__API_HOOK(TakeDamage)(entvars_t *pevInflictor, entva
+ 
+ 	if (bTookDamage)
+ 	{
++		ShowDamage(this, pAttack, int(flDamage));
++
+ 		if (TheBots)
+ 		{
+ 			TheBots->OnEvent(EVENT_PLAYER_TOOK_DAMAGE, this, pAttack);

@@ -17,6 +17,8 @@ Sources live in `third_party/`, build output in `build/`, the playable tree in
 2. Inside `third_party/cs16-client/3rdparty/yapb`, apply from `patches/` with
    `git apply`, in this order: `yapb-macos-min-version.patch`,
    `yapb-macos-exit-crash.patch`, `yapb-ai-commander.patch`.
+   Then apply `regamedll-show-damage.patch` inside
+   `third_party/cs16-client/3rdparty/ReGameDLL_CS`.
 3. Unpack `xash3d-fwgs-apple-arm64.tar.xz` from the `continuous` release of
    https://github.com/FWGS/xash3d-fwgs into `run/`.
 4. Build and install:
@@ -58,3 +60,8 @@ answer fails or an optional `--max-requests` is reached, the bots decide on thei
 
 `--play` uses a separate copy of `run/` in `play/`, so rebuilding does not touch
 a running game: `cp -Rc run play`.
+
+## Damage numbers
+
+`mp_show_damage 1` shows damage next to the crosshair: received in red with a
+minus sign, dealt in blue. `commander.py` turns it on.

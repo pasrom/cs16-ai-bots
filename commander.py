@@ -153,7 +153,7 @@ class Commander:
                   "-ip", "127.0.0.1", "-noip6", "-port", str(a.port),
                   "+sv_lan", "1", "+maxplayers", "12", "+rcon_password", self.password,
                   "+log", "on", "+mp_logecho", "1", "+yb_join_after_player", "0",
-                  "+yb_quota_mode", "normal", "+yb_ai_events", "1"]
+                  "+yb_quota_mode", "normal", "+yb_ai_events", "1", "+mp_show_damage", "1"]
         if a.play:
             mode = ["-windowed", "-width", "1600", "-height", "900", "-console",
                     "+yb_quota", "9", "+yb_difficulty", str(a.difficulty), "+mp_freezetime", "4"]
