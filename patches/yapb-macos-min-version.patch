@@ -1,0 +1,15 @@
+diff --git a/cmake/YapbFlags.cmake b/cmake/YapbFlags.cmake
+index 9db0312..7529f27 100644
+--- a/cmake/YapbFlags.cmake
++++ b/cmake/YapbFlags.cmake
+@@ -185,8 +185,8 @@ if(CLANG_OR_GCC AND NOT ANDROID)
+       list(APPEND _ldflags -Wl,--as-needed -Wl,--no-undefined)
+       list(APPEND _dist_ldflags -Wl,-soname,yapb${LIB_SUFFIX}.dylib)
+     else()
+-      list(APPEND _cflags -mmacosx-version-min=10.9)
+-      list(APPEND _ldflags -lstdc++ -mmacosx-version-min=10.9)
++      list(APPEND _cflags -mmacosx-version-min=11.0)
++      list(APPEND _ldflags -lstdc++ -mmacosx-version-min=11.0)
+     endif()
+   endif()
+ 

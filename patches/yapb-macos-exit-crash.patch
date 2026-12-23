@@ -1,0 +1,35 @@
+diff --git a/src/engine.cpp b/src/engine.cpp
+index 53a6d73..252c197 100644
+--- a/src/engine.cpp
++++ b/src/engine.cpp
+@@ -914,6 +914,14 @@ void Game::ConstructCsBinaryName (ystl::SmallArray<ystl::String> &libs) {
+   }
+ }
+ 
++// on macos closing the game library from our static destructor also unmaps this
++// library, so the destructor returns into unmapped memory and crashes at exit
++#if defined(__APPLE__)
++static constexpr bool kUnloadGameLib = false;
++#else
++static constexpr bool kUnloadGameLib = true;
++#endif
++
+ bool Game::LoadCsBinary () {
+   ystl::StringRef modname = GetRunningModName ();
+ 
+@@ -985,13 +993,13 @@ bool Game::LoadCsBinary () {
+       if (Is (GameFlags::Metamod)) {
+         return false;
+       }
+-      game_lib_.load (path);
++      game_lib_.load (path, kUnloadGameLib);
+ 
+       // verify dll is ok
+       return lib_check (lib, path);
+     }
+     else {
+-      game_lib_.load (path);
++      game_lib_.load (path, kUnloadGameLib);
+ 
+       // verify dll is ok
+       if (!lib_check (lib, path)) {
