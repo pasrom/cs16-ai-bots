@@ -52,7 +52,8 @@ Sources live in `third_party/`, build output in `build/`, the playable tree in
 - `yb_ai_decoy_t N` sends N terrorists without the bomb to the other site.
 - `yb_ai_pace_t`: 0 normal, 1 rush, 2 walk quietly.
 - `yb_ai_hold_ct N`: N counter-terrorists defend site 1, the others site 2,
-  `-1` lets the bots decide. It can change mid-round.
+  `-1` lets the bots decide.
+- `yb_ai_rotate_ct N`: all living counter-terrorists but one move to site N.
 - `yb_ai_buy_t`, `yb_ai_buy_ct`: 0 wait for an order (at most 2.5 seconds), 1 buy,
   2 save, 3 own judgement.
 - `yb_ai_plan_t`, `yb_ai_plan_ct`: text shown to the humans of that team.
@@ -81,8 +82,9 @@ strategy is written to `policy.json`.
     python3 learn.py eval --llm --hours 0.5 --servers 12
     python3 learn.py report
 
-`--play` uses a separate copy of `run/` in `play/`, so rebuilding does not touch
-a running game: `cp -Rc run play`.
+`--play` starts a server and a game window that joins it, because the server console
+shows the orders of both teams. It uses a copy of `run/` in `play/`, so rebuilding
+does not touch a running game: `cp -Rc run play`.
 
 ## Damage numbers
 

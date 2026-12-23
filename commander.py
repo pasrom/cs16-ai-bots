@@ -36,6 +36,7 @@ ANSI = re.compile(r"\x1b\[[0-9;]*m")
 # Anchored to the line start, chat lines carry the player name there.
 EVENT = re.compile(r"^\[\d\d:\d\d:\d\d\] AI_EVENT (\{.*\})\s*$")
 RESULT = re.compile(r'^\[\d\d:\d\d:\d\d\] [\d/]+ - [\d:]+: Team "\w+" triggered "(%s)"' % "|".join(RESULTS))
+RESTART = re.compile(r'^\[\d\d:\d\d:\d\d\] [\d/]+ - [\d:]+: World triggered "(Game_Commencing|Restart_Round_|Round_Draw)')
 
 PROMPTS = {"T": """You are the captain of the terrorist team in Counter-Strike 1.6.
 You plan the next round for your whole team.
@@ -66,6 +67,8 @@ BUY = {"buy": 1, "save": 2, "own": 3}
 DECOYS = 2
 FAKE_SECONDS = 40  # the decoys join the attack at the latest this long after the round went live
 ROTATE_CONTACTS = 2  # attackers seen near a site before the defence moves there
+CONTACT_WINDOW = 12  # game seconds in which they have to be seen
+DECOY_SECONDS = 5  # game seconds a decoy makes noise at the other site before the fake ends
 
 
 def label_sites(event):
@@ -122,10 +125,13 @@ class Commander:
         self.policy = json.loads(Path(args.policy).read_text()) if args.policy else {}
         self.requests = 0
         self.closing = False
+        self.client = None
         self.reset_match("")
 
     def reset_match(self, map_name):
         self.map = map_name
+        self.match = object()  # late answers and timers of an earlier match do not count
+        self.thinking = set()  # teams whose LLM answer is still on its way
         self.round = 0
         self.labels = {}
         self.history = []
@@ -157,6 +163,12 @@ class Commander:
     def prompt(self, team, players):
         last = self.history[-1]
         won = last["winner"] == team
+        def money(p):
+            # surviving terrorists get nothing when the time runs out, a plant pays even in defeat
+            extra = 800 if team == "T" and last["how"] == "bomb defused" else 0
+            lost = team == "T" and last["how"] == "time ran out" and p["alive"]
+            return min(p["money"] + (0 if lost else income + extra), 16000)
+
         income = WIN_MONEY[last["how"]] if won else min(1400 + 500 * (self.losses[team] - 1), 3400)
         own = [p for p in players if p["team"] == team]
         bots = [p for p in own if not p["human"]]
@@ -164,17 +176,18 @@ class Commander:
         lines = [f"Map: {self.map}. Sites: {', '.join(self.labels.values())}.",
                  f"Score: terrorists {self.score['T']}, counter-terrorists {self.score['CT']}.",
                  f"Your bots: {len(bots)}" + (f", plus {len(own) - len(bots)} human who moves freely" if len(own) > len(bots) else "") + ".",
-                 f"Expected money per bot next round: {', '.join(str(min(p['money'] + income, 16000)) for p in bots)}.",
-                 f"Your bots that keep a rifle: {sum(p['primary'] for p in bots)}. Enemies: {enemies}.",
+                 f"Expected money per bot next round: {', '.join(str(money(p)) for p in bots)}.",
+                 f"Your bots that keep a primary weapon: {sum(p['primary'] for p in bots)}. Enemies: {enemies}.",
                  "Statistics per site:"]
         for label in self.labels.values():
-            hits = [r for r in self.history if (r["target"] if team == "T" else r["attacked"]) == label]
+            hits = [r for r in self.history if (r["reached"] if team == "T" else r["attacked"]) == label]
             wins = sum(r["winner"] == team for r in hits)
-            lines.append(f"- {label}: attacked {len(hits)} times, you won {wins}")
+            lines.append(f"- {label}: {'bomb brought there' if team == 'T' else 'attacked'} {len(hits)} times, you won {wins}")
         lines.append("Earlier rounds, oldest first:")
         for r in self.history[-8:]:
             # each captain knows the own plan and only what could be seen of the enemy
-            seen = f", enemy seen attacking {r['attacked'] or 'neither site'}" if team == "CT" else ""
+            seen = f", enemy seen attacking {r['attacked'] or 'neither site'}" if team == "CT" else (
+                f", bomb carrier reached {r['reached'] or 'no site'}")
             lines.append(f"- {r['text'][team]}{seen}, bomb {'planted' if r['planted'] else 'not planted'}, "
                          f"{r['winner']} won ({r['how']}), survivors T {r['alive']['T']} CT {r['alive']['CT']}")
         return "\n".join(lines)
@@ -184,7 +197,7 @@ class Commander:
         source = self.sources[team]
         bots = sum(p["team"] == team and not p["human"] for p in players)
         started = time.monotonic()
-        map_name = self.map
+        match = self.match
         reason = ""
         try:
             if source == "llm" and self.history:
@@ -200,9 +213,14 @@ class Commander:
                 plan = random_plan(team)
         except Exception as error:  # any failure means: the bots decide
             self.say(f"{team} no plan, {type(error).__name__}: {str(error)[:120]}")
+            with self.lock:
+                self.thinking.discard(team)
+                if self.match is match and self.current and self.current["plan"][team] is None:
+                    self.rcon(f"yb_ai_buy_{team.lower()} {BUY['own']}")
             return
         with self.lock:
-            if self.round > round_number or self.map != map_name or (self.round == round_number and not self.current):
+            self.thinking.discard(team)
+            if self.round > round_number or self.match is not match or (self.round == round_number and not self.current):
                 print(f"{team} plan for round {round_number} came too late", flush=True)
                 return
             self.pending[team] = plan
@@ -216,6 +234,8 @@ class Commander:
         if plan is None or self.current["plan"][team] is not None:
             return
         bots = self.current["bots"][team]
+        if team == "CT":
+            plan["first"] = min(plan["first"], bots)  # the team may have changed since
         if late and self.played() > 2:
             plan["buy"] = "own"  # the bots have already bought on their own
         self.current["plan"][team] = plan
@@ -226,7 +246,7 @@ class Commander:
             self.current["target"] = self.labels[plan["site"]]
             if plan["tactic"] == "fake":
                 self.rcon(f"yb_ai_decoy_t {DECOYS}")
-                timer = threading.Timer((self.args.freezetime + FAKE_SECONDS) / self.args.speed, self.end_fake, [self.round, self.map])
+                timer = threading.Timer((self.args.freezetime + FAKE_SECONDS) / self.args.speed, self.end_fake, [self.round, self.match])
                 timer.daemon = True
                 timer.start()
             self.rcon(f"yb_ai_pace_t {2 if plan['tactic'] == 'fake' else PACE[plan['tactic']]}")
@@ -235,9 +255,9 @@ class Commander:
             self.rcon(f"yb_ai_hold_ct {plan['first']}")
         self.rcon(f'yb_ai_plan_{side} "Plan: {self.current["text"][team]}"')
 
-    def end_fake(self, round_number, map_name):
+    def end_fake(self, round_number, match):
         with self.lock:
-            if self.round == round_number and self.map == map_name and self.current and not self.current["fake_over"]:
+            if self.round == round_number and self.match is match and self.current and not self.current["fake_over"]:
                 self.current["fake_over"] = True
                 self.rcon("yb_ai_decoy_t 0")
                 self.rcon("yb_ai_pace_t 1")
@@ -245,13 +265,11 @@ class Commander:
 
     def rotate(self, site):
         """Move the defence to an attacked site, one bot stays behind."""
-        bots = self.current["bots"]["CT"]
         plan = self.current["plan"]["CT"]
         if plan is None or not plan.get("rotate", True) or self.current["focus"] == site:
             return
         self.current["focus"] = site
-        first = max(bots - 1, 1) if site == 1 else min(1, bots - 1)
-        self.rcon(f"yb_ai_hold_ct {first}")
+        self.rcon(f"yb_ai_rotate_ct {site}")
         self.say(f"CT rotate to {self.labels[site]}")
 
     def on_round_start(self, event):
@@ -263,7 +281,7 @@ class Commander:
             players = event["players"]
             bots = {t: sum(p["team"] == t and not p["human"] for p in players) for t in ("T", "CT")}
             self.current = {"plan": {"T": None, "CT": None}, "text": {"T": "no order", "CT": "no order"},
-                            "bots": bots, "attacked": "", "target": "", "planted": False, "contacts": {},
+                            "bots": bots, "attacked": "", "target": "", "reached": "", "planted": False, "contacts": {},
                             "focus": 0, "near": None, "fps": 0, "detail": [], "fake_over": False, "rifles": {}, "started": time.monotonic()}
             for team in ("T", "CT"):
                 led = self.sources[team] != "none" and len(self.labels) == 2 and bots[team]
@@ -271,8 +289,10 @@ class Commander:
                     self.rcon(f"yb_ai_buy_{team.lower()} {BUY['own']}")
                 elif self.pending.get(team):
                     self.apply(team)
-                elif not self.history:
+                elif self.sources[team] != "llm" or not self.history:
                     self.make_plan(team, self.round, players)
+                elif team not in self.thinking:
+                    self.rcon(f"yb_ai_buy_{team.lower()} {BUY['own']}")  # no answer is coming
 
     def on_snapshot(self, event):
         """Round is over: note the survivors and plan the next round."""
@@ -287,20 +307,21 @@ class Commander:
                 self.rcon("quit")
                 return
             for team in ("T", "CT"):
-                if self.sources[team] == "none" or len(self.labels) != 2:
+                if self.sources[team] == "none" or len(self.labels) != 2 or not last["bots"][team]:
                     continue
                 if self.sources[team] == "llm":
                     if self.args.max_requests and self.requests >= self.args.max_requests:
                         self.say("request budget used up, bots decide")
                         continue
                     self.requests += 1
+                self.thinking.add(team)
                 threading.Thread(target=self.make_plan, args=(team, self.round + 1, players), daemon=True).start()
 
     def record(self, r):
         if self.args.record:
             row = {"map": self.map, "round": self.round, "sources": self.sources, "plan": r["plan"],
                    "winner": r["winner"], "how": r["how"], "planted": r["planted"], "attacked": r["attacked"], "near": r["near"], "fps": r["fps"], "detail": r["detail"],
-                   "target": r["target"], "alive": r["alive"], "bots": r["bots"], "rifles": r["rifles"],
+                   "target": r["target"], "reached": r["reached"], "alive": r["alive"], "bots": r["bots"], "rifles": r["rifles"],
                    "seconds": r["seconds"], "speed": self.args.speed, "tag": self.args.tag}
             with open(self.args.record, "a") as out:
                 out.write(json.dumps(row) + "\n")
@@ -323,19 +344,23 @@ class Commander:
             self.say(f"CT defence at 20s: {near}, {event['alive']} alive")
         elif self.current and kind == "contact":
             with self.lock:
-                contacts = self.current["contacts"]
-                contacts[event["site"]] = contacts.get(event["site"], 0) + 1
-                if contacts[event["site"]] == ROTATE_CONTACTS:
+                seen = self.current["contacts"].setdefault(event["site"], {})
+                seen[event["enemy"]] = event["time"]
+                if sum(event["time"] - t <= CONTACT_WINDOW for t in seen.values()) >= ROTATE_CONTACTS:
                     if not self.current["planted"]:
                         self.current["attacked"] = self.labels[event["site"]]
                     self.rotate(event["site"])
-                    plan = self.current["plan"]["T"]
-                    if plan and plan["tactic"] == "fake" and event["site"] != plan["site"]:
-                        self.end_fake(self.round, self.map)
         elif self.current and kind in ("site_entered", "bomb_planted"):
             if kind == "bomb_planted":
                 self.current["planted"] = True
                 self.current["attacked"] = self.labels[event["site"]]
+            if kind == "bomb_planted" or event["c4"]:
+                self.current["reached"] = self.labels[event["site"]]
+            plan = self.current["plan"]["T"]
+            if plan and plan["tactic"] == "fake" and event["site"] != plan["site"] and not event.get("c4"):
+                timer = threading.Timer(DECOY_SECONDS / self.args.speed, self.end_fake, [self.round, self.match])
+                timer.daemon = True
+                timer.start()
             after = f" at {event['time']}s" if "time" in event else ""
             self.say(f"{kind} {self.labels[event['site']]}{' with bomb' if event.get('c4') else ''}{after}")
 
@@ -344,6 +369,14 @@ class Commander:
         event = EVENT.match(line)
         if event:
             self.on_event(json.loads(event[1]))
+            return
+        restart = RESTART.match(line)
+        if restart:
+            with self.lock:
+                if restart[1] == "Round_Draw":
+                    self.current = None  # nobody won, there is nothing to learn from it
+                else:
+                    self.reset_match("")
             return
         won = RESULT.match(line)
         if won and self.current:
@@ -372,18 +405,32 @@ class Commander:
                   "+log", "on", "+mp_logecho", "1", "+yb_join_after_player", "0",
                   "+yb_quota_mode", "normal", "+yb_ai_events", "1", "+mp_show_damage", "1",
                   "+yb_difficulty", str(a.difficulty), "+mp_freezetime", str(a.freezetime)]
+        # bots do not count as players, without them the server would run at 20 frames per second
+        common += ["-dedicated", "-nowriteconfig", "+sv_hibernate_when_empty", "0"]
         if a.play:
-            mode = ["-windowed", "-width", "1600", "-height", "900", "-console", "+yb_quota", "9"]
+            mode = ["+yb_quota", "9"]
         else:
-            mode = ["-dedicated", "-nowriteconfig", "+yb_quota", "10", "+mp_roundtime", "2",
-                    "-sys_ticrate", str(100 * a.speed), "+sys_timescale", str(a.speed),
-                    # bots do not count as players, the server would run at 20 frames per second
-                    "+sv_hibernate_when_empty", "0"]
+            mode = ["+yb_quota", "10", "+mp_roundtime", "2",
+                    "-sys_ticrate", str(100 * a.speed), "+sys_timescale", str(a.speed)]
         return common + mode + ["+map", a.map]
+
+    def join(self):
+        """Open the game window. The server is a separate process, its console shows the enemy's orders."""
+        with self.lock:
+            if self.client is None:
+                self.client = subprocess.Popen(
+                    ["./xash3d", "-game", "cstrike", "-windowed", "-width", "1600", "-height", "900",
+                     "+connect", f"127.0.0.1:{self.args.port}"],
+                    cwd=ROOT / "play", stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                threading.Thread(target=self.leave, daemon=True).start()
+
+    def leave(self):
+        self.client.wait()
+        self.rcon("quit")
 
     def run(self):
         # without a window there is no reason for an icon in the Dock
-        hidden = {} if self.args.play else {"SDL_VIDEODRIVER": "dummy", "SDL_MAC_BACKGROUND_APP": "1"}
+        hidden = {"SDL_VIDEODRIVER": "dummy", "SDL_MAC_BACKGROUND_APP": "1"}
         game = subprocess.Popen(self.command_line(), env={**os.environ, **hidden}, cwd=ROOT / ("play" if self.args.play else "run"),
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 text=True, errors="replace", bufsize=1)
@@ -395,6 +442,8 @@ class Commander:
                     timer = threading.Timer(delay, action)
                     timer.daemon = True
                     timer.start()
+            if self.args.play:
+                threading.Timer(4, self.join).start()  # the map has to be loaded
             for line in game.stdout:
                 try:
                     self.on_line(line)

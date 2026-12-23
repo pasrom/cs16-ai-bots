@@ -12,10 +12,10 @@ index 5544e5f..0ea2b5f 100644
    "src/cvars.cpp"
 diff --git a/inc/commander.h b/inc/commander.h
 new file mode 100644
-index 0000000..e32d1c6
+index 0000000..e0451da
 --- /dev/null
 +++ b/inc/commander.h
-@@ -0,0 +1,84 @@
+@@ -0,0 +1,90 @@
 +//
 +// External tactical commander: publishes round events as json lines on the
 +// server console and applies team orders received through console variables.
@@ -35,6 +35,7 @@ index 0000000..e32d1c6
 +  static constexpr float kBuyHoldTime = 2.5f; // longest wait for a purchase order
 +  static constexpr float kLoadoutDelay = 0.0f; // purchases have to be done when the round goes live
 +  static constexpr float kDefenceDelay = 20.0f; // defenders are in place by then
++  static constexpr float kContactMemory = 5.0f; // an enemy still in sight is reported again after this time
 +  static constexpr float kDefenceRadius = 1000.0f;
 +  static constexpr float kSlowPaceDelay = 8.0f; // slow pace still leaves the spawn running
 +
@@ -48,6 +49,9 @@ index 0000000..e32d1c6
 +  float buy_hold_until_ {};
 +  bool bomb_was_planted_ {};
 +  float round_seen_time_ {}; // when this round was first seen
++  int rotate_site_ {}; // site the counter-terrorists were called to
++  int anchor_ {}; // entity index of the bot that stays behind, 0 for nobody
++  float contact_reset_time_ {}; // older sightings are forgotten then
 +  int frames_ {}; // server frames this round, tells whether the machine keeps up
 +  uint32_t entered_mask_ {}; // terrorists already reported at a site this round
 +  uint32_t contact_mask_[kMaxSites] {}; // terrorists seen by counter-terrorists near a site this round
@@ -56,6 +60,8 @@ index 0000000..e32d1c6
 +  void FindSites ();
 +  void EmitSnapshot (ystl::StringRef event) const;
 +  void EmitContacts ();
++  void UpdateRotation ();
++  int GetPost (const Bot *bot) const;
 +  void MergeSites ();
 +  void ResetOrders () const;
 +  void ShowPlan (Team team, ConVar &plan) const;
@@ -101,10 +107,10 @@ index 0000000..e32d1c6
 +
 +} // namespace bot
 diff --git a/inc/cvars.h b/inc/cvars.h
-index 61764eb..5c8411a 100644
+index 61764eb..345c18b 100644
 --- a/inc/cvars.h
 +++ b/inc/cvars.h
-@@ -245,6 +245,110 @@ inline ConVar cv_debug {
+@@ -245,6 +245,121 @@ inline ConVar cv_debug {
    }
  };
  
@@ -135,6 +141,17 @@ index 61764eb..5c8411a 100644
 +    .name = "ai_pace_t",
 +    .value = "0",
 +    .info = "Pace of the terrorist bots: 0 is normal, 1 rushes without camping, 2 walks quietly after the first seconds.",
++    .bounded = true,
++    .min = 0.0f,
++    .max = 2.0f,
++  }
++};
++
++inline ConVar cv_ai_rotate_ct {
++  {
++    .name = "ai_rotate_ct",
++    .value = "0",
++    .info = "All counter-terrorist bots but one move to this bomb site. 0 keeps the distribution.",
 +    .bounded = true,
 +    .min = 0.0f,
 +    .max = 2.0f,
@@ -327,10 +344,10 @@ index 016f01a..dccf38a 100644
  
 diff --git a/src/commander.cpp b/src/commander.cpp
 new file mode 100644
-index 0000000..0ceb3b3
+index 0000000..840b205
 --- /dev/null
 +++ b/src/commander.cpp
-@@ -0,0 +1,372 @@
+@@ -0,0 +1,424 @@
 +//
 +// External tactical commander, see commander.h
 +//
@@ -389,6 +406,7 @@ index 0000000..0ceb3b3
 +  cv_ai_pace_t.Set (0);
 +  cv_ai_decoy_t.Set (0);
 +  cv_ai_hold_ct.Set (-1);
++  cv_ai_rotate_ct.Set (0);
 +  cv_ai_buy_t.Set (0);
 +  cv_ai_buy_ct.Set (0);
 +}
@@ -433,9 +451,20 @@ index 0000000..0ceb3b3
 +    }
 +    return rank < decoys ? order % site_count_ + 1 : order;
 +  }
++  if (bot->team_ != Team::CT || site_count_ < 2) {
++    return 0;
++  }
++
++  if (rotate_site_ != 0) {
++    return bot->Index () == anchor_ ? rotate_site_ % site_count_ + 1 : rotate_site_;
++  }
++  return GetPost (bot);
++}
++
++int Commander::GetPost (const Bot *bot) const {
 +  const int first_site = cv_ai_hold_ct.As<int> ();
 +
-+  if (bot->team_ != Team::CT || first_site < 0 || site_count_ < 2) {
++  if (first_site < 0) {
 +    return 0;
 +  }
 +  int rank = 0;
@@ -447,6 +476,33 @@ index 0000000..0ceb3b3
 +    }
 +  }
 +  return rank < first_site ? 1 : 2;
++}
++
++void Commander::UpdateRotation () {
++  const int site = cv_ai_rotate_ct.As<int> ();
++
++  if (site == rotate_site_) {
++    return;
++  }
++  rotate_site_ = site;
++  anchor_ = 0;
++
++  // one of the living defenders of the other site stays, a team of two or less cannot afford that
++  int alive = 0;
++
++  for (const auto &bot : bots) {
++    if (bot.is_alive_ && bot.team_ == Team::CT) {
++      ++alive;
++
++      if (anchor_ == 0 && GetPost (&bot) != site) {
++        anchor_ = bot.Index ();
++      }
++    }
++  }
++
++  if (alive < 3) {
++    anchor_ = 0;
++  }
 +}
 +
 +int Commander::NearestSite (const ystl::Vector &origin) const {
@@ -598,12 +654,22 @@ index 0000000..0ceb3b3
 +}
 +
 +void Commander::EmitContacts () {
++  if (contact_reset_time_ < game.Time ()) {
++    contact_reset_time_ = game.Time () + kContactMemory;
++    ystl::fill (contact_mask_, 0u);
++  }
++
 +  // only what a living counter-terrorist sees right now becomes known to the team
 +  for (const auto &bot : bots) {
 +    if (!bot.is_alive_ || bot.team_ != Team::CT || game.IsNullEntity (bot.enemy_.current)) {
 +      continue;
 +    }
 +    const auto origin = game.GetEntityOrigin (bot.enemy_.current);
++
++    // bots keep a target behind a wall for a while
++    if (!util.IsVisible (origin, bot.Ent ())) {
++      continue;
++    }
 +    const int site = NearestSite (origin);
 +
 +    if (site < 0 || sites_[site].distance_sq (origin) > ystl::sqrf (kDefenceRadius)) {
@@ -615,7 +681,7 @@ index 0000000..0ceb3b3
 +      continue;
 +    }
 +    contact_mask_[site] |= bit;
-+    Emit (ystl::strings.format ("{\"event\":\"contact\",\"site\":%d,\"time\":%d}", site + 1,
++    Emit (ystl::strings.format ("{\"event\":\"contact\",\"site\":%d,\"enemy\":%d,\"time\":%d}", site + 1, game.IndexOfEntity (bot.enemy_.current),
 +      static_cast<int> (game.Time () - game_state.GetRoundStartTime ())));
 +  }
 +}
@@ -652,6 +718,8 @@ index 0000000..0ceb3b3
 +    buy_hold_until_ = game.Time () + kBuyHoldTime;
 +    entered_mask_ = 0;
 +    frames_ = 0;
++    rotate_site_ = 0;
++    anchor_ = 0;
 +    round_seen_time_ = game.Time ();
 +    ystl::fill (contact_mask_, 0u);
 +    bomb_was_planted_ = false;
@@ -667,6 +735,7 @@ index 0000000..0ceb3b3
 +    return;
 +  }
 +  ++frames_;
++  UpdateRotation ();
 +
 +  if (snapshot_time_ > 0.0f && snapshot_time_ <= game.Time ()) {
 +    snapshot_time_ = 0.0f;

@@ -31,7 +31,7 @@ index 32e6ae0..02e2c60 100644
  extern cvar_t buytime;
  extern cvar_t freezetime;
 diff --git a/regamedll/dlls/player.cpp b/regamedll/dlls/player.cpp
-index d34b74b..fadecff 100644
+index d34b74b..c6c2f15 100644
 --- a/regamedll/dlls/player.cpp
 +++ b/regamedll/dlls/player.cpp
 @@ -899,6 +899,40 @@ void LogAttack(CBasePlayer *pAttacker, CBasePlayer *pVictim, int teamAttack, int
@@ -75,21 +75,25 @@ index d34b74b..fadecff 100644
  LINK_HOOK_CLASS_CHAIN(BOOL, CBasePlayer, TakeDamage, (entvars_t *pevInflictor, entvars_t *pevAttacker, float flDamage, int bitsDamageType), pevInflictor, pevAttacker, flDamage, bitsDamageType)
  
  // Take some damage.
-@@ -1049,6 +1083,8 @@ BOOL EXT_FUNC CBasePlayer::__API_HOOK(TakeDamage)(entvars_t *pevInflictor, entva
+@@ -1047,6 +1081,10 @@ BOOL EXT_FUNC CBasePlayer::__API_HOOK(TakeDamage)(entvars_t *pevInflictor, entva
+ 		LogAttack(pAttack, this, bTeamAttack, int(flDamage), armorHit, pev->health - flDamage, pev->armorvalue, GetKillerWeaponName(pevInflictor, pevAttacker));
+ 		bTookDamage = CBaseMonster::TakeDamage(pevInflictor, pevAttacker, int(flDamage), bitsDamageType);
  
- 		if (bTookDamage)
- 		{
++		// a killing hit reports that no damage was taken
++		if (bTookDamage || pev->health <= 0.0f)
 +			ShowDamage(this, pAttack, int(flDamage));
 +
+ 		if (bTookDamage)
+ 		{
  			if (TheBots)
- 			{
- 				TheBots->OnEvent(EVENT_PLAYER_TOOK_DAMAGE, this, pAttack);
-@@ -1307,6 +1343,8 @@ BOOL EXT_FUNC CBasePlayer::__API_HOOK(TakeDamage)(entvars_t *pevInflictor, entva
+@@ -1305,6 +1343,10 @@ BOOL EXT_FUNC CBasePlayer::__API_HOOK(TakeDamage)(entvars_t *pevInflictor, entva
+ 	// as an int (zero) and think the player is dead! (this will incite a clientside screentilt, etc)
+ 	bTookDamage = CBaseMonster::TakeDamage(pevInflictor, pevAttacker, int(flDamage), bitsDamageType);
  
- 	if (bTookDamage)
- 	{
++	// a killing hit reports that no damage was taken
++	if (bTookDamage || pev->health <= 0.0f)
 +		ShowDamage(this, pAttack, int(flDamage));
 +
+ 	if (bTookDamage)
+ 	{
  		if (TheBots)
- 		{
- 			TheBots->OnEvent(EVENT_PLAYER_TOOK_DAMAGE, this, pAttack);
