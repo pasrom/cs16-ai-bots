@@ -14,8 +14,9 @@ Sources live in `third_party/`, build output in `build/`, the playable tree in
 1. Clone https://github.com/FWGS/cs16-client recursively into
    `third_party/cs16-client` and check out `95d69f01dfb117605fe0d5e002f592247bf0875f`
    (YaPB submodule: `9cb17cce58ef1b10fdfb5bf5daa5ef27de837f0b`).
-2. Apply every file in `patches/` inside `third_party/cs16-client/3rdparty/yapb`
-   with `git apply`.
+2. Inside `third_party/cs16-client/3rdparty/yapb`, apply from `patches/` with
+   `git apply`, in this order: `yapb-macos-min-version.patch`,
+   `yapb-macos-exit-crash.patch`, `yapb-ai-commander.patch`.
 3. Unpack `xash3d-fwgs-apple-arm64.tar.xz` from the `continuous` release of
    https://github.com/FWGS/xash3d-fwgs into `run/`.
 4. Build and install:
@@ -36,3 +37,18 @@ Sources live in `third_party/`, build output in `build/`, the playable tree in
       -ip 127.0.0.1 -noip6 -nowriteconfig +sv_lan 1 +maxplayers 12 \
       +log on +mp_logecho 1 +yb_quota 10 +yb_quota_mode normal \
       +yb_join_after_player 0 +map de_dust2
+
+## Tactical orders
+
+`yapb-ai-commander.patch` adds two console variables:
+
+- `yb_ai_events 1` prints `AI_EVENT {json}` lines on the server console:
+  `round_start` (bomb sites, team, health, money, position), `site_entered`
+  and `bomb_planted`.
+- `yb_ai_site_t N` sends the terrorists to bomb site N as numbered in
+  `round_start`, `0` lets the bots decide. It can change mid-round.
+
+`commander.py` starts a match and gives orders live. Its policy is a
+placeholder that alternates between the sites:
+
+    python3 commander.py --seconds 75 --switch-after 5

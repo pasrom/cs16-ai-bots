@@ -1,0 +1,352 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 5544e5f..0ea2b5f 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -89,6 +89,7 @@ set(SRC
+   "src/chatlib.cpp"
+   "src/clients.cpp"
+   "src/combat.cpp"
++  "src/commander.cpp"
+   "src/config.cpp"
+   "src/control.cpp"
+   "src/cvars.cpp"
+diff --git a/inc/commander.h b/inc/commander.h
+new file mode 100644
+index 0000000..e617074
+--- /dev/null
++++ b/inc/commander.h
+@@ -0,0 +1,54 @@
++//
++// External tactical commander: publishes round events as json lines on the
++// server console and applies team orders received through console variables.
++//
++// SPDX-License-Identifier: Unlicense
++//
++
++#pragma once
++
++namespace bot {
++
++class Commander final : public ystl::Singleton<Commander> {
++private:
++  static constexpr int kMaxSites = 4;
++  static constexpr float kSiteRadius = 600.0f;
++  static constexpr float kSnapshotDelay = 0.3f; // let respawn and money settle
++
++  ystl::Vector sites_[kMaxSites] {};
++  int site_count_ {};
++
++  float seen_round_start_ {};
++  float snapshot_time_ {};
++  bool bomb_was_planted_ {};
++  uint32_t entered_mask_ {}; // terrorists already reported at a site this round
++
++private:
++  void FindSites ();
++  void EmitRoundStart () const;
++  void EmitSiteEntries ();
++  void Emit (ystl::StringRef json) const;
++
++public:
++  Commander () = default;
++  ~Commander () = default;
++
++public:
++  void Frame ();
++
++  // ordered bomb site for terrorists, 1-based, zero when there is no order
++  int GetOrder () const;
++
++  // zero-based index of the closest site, -1 when the map has none
++  int NearestSite (const ystl::Vector &origin) const;
++
++  // random goal node that belongs to the ordered site
++  int PickNode () const;
++
++  bool IsAtOrderedSite (const ystl::Vector &origin) const;
++  const ystl::Vector &GetOrderedOrigin () const;
++};
++
++YSTL_EXPOSE_GLOBAL_SINGLETON (Commander, commander);
++
++} // namespace bot
+diff --git a/inc/cvars.h b/inc/cvars.h
+index 61764eb..9495adb 100644
+--- a/inc/cvars.h
++++ b/inc/cvars.h
+@@ -245,6 +245,28 @@ inline ConVar cv_debug {
+   }
+ };
+ 
++inline ConVar cv_ai_events {
++  {
++    .name = "ai_events",
++    .value = "0",
++    .info = "Publishes round events as json lines on the server console for an external commander.",
++    .bounded = true,
++    .min = 0.0f,
++    .max = 1.0f,
++  }
++};
++
++inline ConVar cv_ai_site_t {
++  {
++    .name = "ai_site_t",
++    .value = "0",
++    .info = "Orders all terrorist bots to this bomb site, numbered as in the round_start event. Zero lets the bots decide.",
++    .bounded = true,
++    .min = 0.0f,
++    .max = 4.0f,
++  }
++};
++
+ inline ConVar cv_debug_goal {
+   {
+     .name = "debug_goal",
+diff --git a/inc/navigate.h b/inc/navigate.h
+index fd0efeb..f40b67a 100644
+--- a/inc/navigate.h
++++ b/inc/navigate.h
+@@ -356,6 +356,7 @@ public:
+   ystl::CountdownTimer fall_down_timer_ {}; // time bot started to fall
+   float duck_for_jump_ {}; // is bot needed to duck for double jump
+ 
++  int ai_order_ {}; // last external site order this bot acted on
+   int prev_goal_index_ {}; // holds destination goal node
+   int chosen_goal_index_ {}; // used for experience, same as above
+ 
+diff --git a/inc/yapb.h b/inc/yapb.h
+index 9104bd5..f6b1d2b 100644
+--- a/inc/yapb.h
++++ b/inc/yapb.h
+@@ -69,6 +69,7 @@ class TickManager;
+ #include "analyze.h"
+ #include "fakeping.h"
+ #include "funmode.h"
++#include "commander.h"
+ 
+ namespace bot {
+ 
+diff --git a/src/commander.cpp b/src/commander.cpp
+new file mode 100644
+index 0000000..36f75af
+--- /dev/null
++++ b/src/commander.cpp
+@@ -0,0 +1,152 @@
++//
++// External tactical commander, see commander.h
++//
++// SPDX-License-Identifier: Unlicense
++//
++
++#include <yapb.h>
++
++namespace bot {
++
++void Commander::Emit (ystl::StringRef json) const {
++  engfuncs.pfnServerPrint (ystl::String (ystl::strings.format ("AI_EVENT %s\n", json.chars ())).chars ());
++}
++
++void Commander::FindSites () {
++  site_count_ = 0;
++
++  for (const auto &classname : { "func_bomb_target", "info_bomb_target" }) {
++    game.SearchEntities ("classname", classname, [&] (edict_t *ent) {
++      if (site_count_ >= kMaxSites) {
++        return EntitySearchResult::Break;
++      }
++      sites_[site_count_++] = game.GetEntityOrigin (ent);
++      return EntitySearchResult::Continue;
++    });
++  }
++}
++
++int Commander::GetOrder () const {
++  const int order = cv_ai_site_t.As<int> ();
++  return order >= 1 && order <= site_count_ ? order : 0;
++}
++
++int Commander::NearestSite (const ystl::Vector &origin) const {
++  int nearest = -1;
++  float nearest_sq = kInfiniteDistance;
++
++  for (int i = 0; i < site_count_; ++i) {
++    const float distance_sq = sites_[i].distance_sq (origin);
++
++    if (distance_sq < nearest_sq) {
++      nearest_sq = distance_sq;
++      nearest = i;
++    }
++  }
++  return nearest;
++}
++
++int Commander::PickNode () const {
++  const int order = GetOrder ();
++
++  if (order == 0) {
++    return kInvalidNodeIndex;
++  }
++  int picked = kInvalidNodeIndex;
++  int seen = 0;
++
++  // reservoir sampling, every node of the site is equally likely
++  for (const auto &point : graph.GetPoints (PointType::Goal)) {
++    if (graph.Exists (point) && NearestSite (graph[point].origin) == order - 1 && ystl::rg (0, seen++) == 0) {
++      picked = point;
++    }
++  }
++  return picked;
++}
++
++bool Commander::IsAtOrderedSite (const ystl::Vector &origin) const {
++  return GetOrder () != 0 && GetOrderedOrigin ().distance_sq (origin) < ystl::sqrf (kSiteRadius);
++}
++
++const ystl::Vector &Commander::GetOrderedOrigin () const {
++  return sites_[ystl::max (GetOrder (), 1) - 1];
++}
++
++void Commander::EmitRoundStart () const {
++  ystl::String json {};
++  json.assignf ("{\"event\":\"round_start\",\"map\":\"%s\",\"sites\":[", game.GetMapName ());
++
++  for (int i = 0; i < site_count_; ++i) {
++    json.appendf ("%s[%d,%d,%d]", i > 0 ? "," : "", static_cast<int> (sites_[i].x), static_cast<int> (sites_[i].y),
++      static_cast<int> (sites_[i].z));
++  }
++  json.append ("],\"bots\":[");
++  bool first = true;
++
++  for (const auto &bot : bots) {
++    if (!bot.is_alive_ || (bot.team_ != Team::Terrorist && bot.team_ != Team::CT)) {
++      continue;
++    }
++    json.appendf ("%s{\"team\":\"%s\",\"hp\":%d,\"money\":%d,\"c4\":%s,\"pos\":[%d,%d,%d]}", first ? "" : ",",
++      bot.team_ == Team::Terrorist ? "T" : "CT", static_cast<int> (bot.pev->health), bot.money_amount_,
++      bot.has_c4_ ? "true" : "false", static_cast<int> (bot.pev->origin.x), static_cast<int> (bot.pev->origin.y),
++      static_cast<int> (bot.pev->origin.z));
++    first = false;
++  }
++  json.append ("]}");
++  Emit (json);
++}
++
++void Commander::EmitSiteEntries () {
++  for (const auto &bot : bots) {
++    const auto bit = 1u << static_cast<uint32_t> (bot.Index () & 31);
++
++    if (!bot.is_alive_ || bot.team_ != Team::Terrorist || (entered_mask_ & bit) != 0) {
++      continue;
++    }
++    const int site = NearestSite (bot.pev->origin);
++
++    if (site < 0 || sites_[site].distance_sq (bot.pev->origin) > ystl::sqrf (kSiteRadius)) {
++      continue;
++    }
++    entered_mask_ |= bit;
++    Emit (ystl::strings.format ("{\"event\":\"site_entered\",\"site\":%d,\"c4\":%s}", site + 1, bot.has_c4_ ? "true" : "false"));
++  }
++}
++
++void Commander::Frame () {
++  if (!game.MapIs (MapFlags::Demolition)) {
++    return;
++  }
++  const float round_start = game_state.GetRoundStartTime ();
++
++  if (!ystl::fequal (round_start, seen_round_start_)) {
++    seen_round_start_ = round_start;
++    snapshot_time_ = game.Time () + kSnapshotDelay;
++    entered_mask_ = 0;
++    bomb_was_planted_ = false;
++
++    FindSites ();
++  }
++
++  if (!cv_ai_events) {
++    return;
++  }
++
++  if (snapshot_time_ > 0.0f && snapshot_time_ <= game.Time ()) {
++    snapshot_time_ = 0.0f;
++    EmitRoundStart ();
++  }
++  const bool planted = game_state.IsBombPlanted ();
++
++  if (planted && !bomb_was_planted_ && !game_state.GetBombOrigin ().empty ()) {
++    bomb_was_planted_ = true;
++    Emit (ystl::strings.format ("{\"event\":\"bomb_planted\",\"site\":%d}", NearestSite (game_state.GetBombOrigin ()) + 1));
++  }
++
++  if (!planted && !game_state.IsRoundOver ()) {
++    EmitSiteEntries ();
++  }
++}
++
++} // namespace bot
+diff --git a/src/engine.cpp b/src/engine.cpp
+index 252c197..fc54c3a 100644
+--- a/src/engine.cpp
++++ b/src/engine.cpp
+@@ -1356,6 +1356,9 @@ void Game::UpdateFrame () {
+   // run stuff periodically
+   SlowFrame ();
+ 
++  // publish round events for the external commander
++  commander.Frame ();
++
+   // rebuild vistable if needed
+   vistab.Rebuild ();
+ 
+diff --git a/src/navigate.cpp b/src/navigate.cpp
+index c2b24aa..3995756 100644
+--- a/src/navigate.cpp
++++ b/src/navigate.cpp
+@@ -50,11 +50,25 @@ int Bot::FindBestGoal () {
+ 
+   // chooses a destination (goal) node for a bot
+   if (team_ == Team::Terrorist && game.MapIs (MapFlags::Demolition)) {
++    const int ordered = game_state.IsBombPlanted () ? kInvalidNodeIndex : commander.PickNode ();
++
++    // the carrier must not settle for the wrong site when crossing it
++    if (has_c4_ && graph.Exists (ordered)) {
++      return chosen_goal_index_ = ordered;
++    }
+     auto result = FindBestGoalWhenBombAction ();
+ 
+     if (graph.Exists (result)) {
+       return result;
+     }
++
++    if (graph.Exists (ordered)) {
++      // escorts hold the site once they got there
++      if (commander.IsAtOrderedSite (pev->origin)) {
++        return chosen_goal_index_ = FindDefendNode (commander.GetOrderedOrigin ());
++      }
++      return chosen_goal_index_ = ordered;
++    }
+   }
+ 
+   // path finding behavior depending on map type
+diff --git a/src/tasks.cpp b/src/tasks.cpp
+index 2222fca..fc1dc3c 100644
+--- a/src/tasks.cpp
++++ b/src/tasks.cpp
+@@ -346,6 +346,16 @@ void Bot::TaskNormal () {
+ 
+   const int debug_goal = cv_debug_goal.As<int> ();
+ 
++  // a new site order invalidates the goal chosen before it
++  if (team_ == Team::Terrorist && ai_order_ != commander.GetOrder ()) {
++    ai_order_ = commander.GetOrder ();
++
++    if (ai_order_ != 0 && !game_state.IsBombPlanted ()) {
++      ClearSearchNodes ();
++      Task ()->data = kInvalidNodeIndex;
++    }
++  }
++
+   // user forced a node as a goal?
+   if (graph.Exists (debug_goal)) {
+     if (Task ()->data != debug_goal) {
