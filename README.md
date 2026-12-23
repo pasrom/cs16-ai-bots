@@ -48,7 +48,13 @@ Sources live in `third_party/`, build output in `build/`, the playable tree in
 - `yb_ai_site_t N` sends the terrorists to bomb site N as numbered in
   `round_start`, `0` lets the bots decide. It can change mid-round.
 
-`commander.py` starts a match and gives orders live. Its policy is a
-placeholder that alternates between the sites:
+`commander.py` starts a match and asks an LLM for a site at every round start.
+It calls the `claude` CLI (default model `claude-haiku-5-5`) with the map, score,
+money and earlier results, and sends the order through rcon on localhost. If the
+answer fails or `--max-requests` is reached, the bots decide on their own.
 
-    python3 commander.py --seconds 75 --switch-after 5
+    python3 commander.py --seconds 95 --max-requests 5   # bots only, no window
+    python3 commander.py --play --port 27015             # join the match
+
+`--play` uses a separate copy of `run/` in `play/`, so rebuilding does not touch
+a running game: `cp -Rc run play`.
