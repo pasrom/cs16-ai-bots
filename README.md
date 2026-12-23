@@ -42,21 +42,30 @@ Sources live in `third_party/`, build output in `build/`, the playable tree in
 
 ## Tactical orders
 
-`yapb-ai-commander.patch` adds two console variables:
+`yapb-ai-commander.patch` adds console variables to YaPB:
 
 - `yb_ai_events 1` prints `AI_EVENT {json}` lines on the server console:
-  `round_start` (bomb sites, team, health, money, position), `site_entered`
-  and `bomb_planted`.
+  `round_start`, `loadout`, `defence`, `site_entered` and `bomb_planted`.
 - `yb_ai_site_t N` sends the terrorists to bomb site N as numbered in
   `round_start`, `0` lets the bots decide. It can change mid-round.
+- `yb_ai_pace_t`: 0 normal, 1 rush, 2 walk quietly.
+- `yb_ai_hold_ct N`: N counter-terrorists defend site 1, the others site 2,
+  `-1` lets the bots decide.
+- `yb_ai_buy_t`, `yb_ai_buy_ct`: 0 wait for an order (at most 8 seconds), 1 buy,
+  2 save, 3 own judgement. Reset every round.
 
-`commander.py` starts a match and asks an LLM for a site at every round start.
-It calls the `claude` CLI (default model `claude-haiku-5-5`) with the map, score,
-money and earlier results, and sends the order through rcon on localhost. If the
-answer fails or an optional `--max-requests` is reached, the bots decide on their own.
+`commander.py` starts a match and gives each team its own LLM captain through the
+`claude` CLI (default model `claude-haiku-5-5`). A captain sees the own money, the
+score and earlier rounds, never the current plan of the enemy. Orders go through
+rcon on localhost. If an answer fails or an optional `--max-requests` is reached,
+the bots decide on their own.
 
-    python3 commander.py --seconds 95 --max-requests 5   # bots only, no window
-    python3 commander.py --play --port 27015             # join the match
+    python3 commander.py --play --port 27015     # join the match
+    python3 commander.py --seconds 100           # bots only, no window
+    python3 commander.py --seconds 100 --ai T    # only the terrorists are led
+
+`--force` sets fixed plans instead of asking the LLM. Keep a freeze time: with
+`--freezetime 0` the bots hardly buy anything after the first round.
 
 `--play` uses a separate copy of `run/` in `play/`, so rebuilding does not touch
 a running game: `cp -Rc run play`.

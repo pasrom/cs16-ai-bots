@@ -12,10 +12,10 @@ index 5544e5f..0ea2b5f 100644
    "src/cvars.cpp"
 diff --git a/inc/commander.h b/inc/commander.h
 new file mode 100644
-index 0000000..e617074
+index 0000000..635c40c
 --- /dev/null
 +++ b/inc/commander.h
-@@ -0,0 +1,54 @@
+@@ -0,0 +1,73 @@
 +//
 +// External tactical commander: publishes round events as json lines on the
 +// server console and applies team orders received through console variables.
@@ -32,12 +32,20 @@ index 0000000..e617074
 +  static constexpr int kMaxSites = 4;
 +  static constexpr float kSiteRadius = 600.0f;
 +  static constexpr float kSnapshotDelay = 0.3f; // let respawn and money settle
++  static constexpr float kBuyHoldTime = 8.0f; // longest wait for a purchase order
++  static constexpr float kLoadoutDelay = 12.0f; // purchases are done by then
++  static constexpr float kDefenceDelay = 20.0f; // defenders are in place by then
++  static constexpr float kDefenceRadius = 1000.0f;
++  static constexpr float kSlowPaceDelay = 8.0f; // slow pace still leaves the spawn running
 +
 +  ystl::Vector sites_[kMaxSites] {};
 +  int site_count_ {};
 +
 +  float seen_round_start_ {};
 +  float snapshot_time_ {};
++  float loadout_time_ {};
++  float defence_time_ {};
++  float buy_hold_until_ {};
 +  bool bomb_was_planted_ {};
 +  uint32_t entered_mask_ {}; // terrorists already reported at a site this round
 +
@@ -45,6 +53,9 @@ index 0000000..e617074
 +  void FindSites ();
 +  void EmitRoundStart () const;
 +  void EmitSiteEntries ();
++  void EmitLoadout () const;
++  void EmitDefence () const;
++  int GetBuyOrder (Team team) const;
 +  void Emit (ystl::StringRef json) const;
 +
 +public:
@@ -54,27 +65,35 @@ index 0000000..e617074
 +public:
 +  void Frame ();
 +
-+  // ordered bomb site for terrorists, 1-based, zero when there is no order
-+  int GetOrder () const;
++  // bomb site this bot was ordered to, 1-based, zero when there is no order
++  int GetOrder (const Bot *bot) const;
 +
 +  // zero-based index of the closest site, -1 when the map has none
 +  int NearestSite (const ystl::Vector &origin) const;
 +
-+  // random goal node that belongs to the ordered site
-+  int PickNode () const;
++  // random goal node that belongs to the given 1-based site
++  int PickNode (int site) const;
 +
-+  bool IsAtOrderedSite (const ystl::Vector &origin) const;
-+  const ystl::Vector &GetOrderedOrigin () const;
++  bool IsAtSite (int site, const ystl::Vector &origin) const;
++  const ystl::Vector &GetSiteOrigin (int site) const;
++
++  // bots wait in the buy zone until the order arrives or the wait times out
++  bool IsBuyHeld (Team team) const;
++  bool IsSaving (Team team) const;
++  bool IsBuyOrdered (Team team) const;
++
++  bool IsRushing (Team team) const;
++  bool IsSneaking (Team team) const;
 +};
 +
 +YSTL_EXPOSE_GLOBAL_SINGLETON (Commander, commander);
 +
 +} // namespace bot
 diff --git a/inc/cvars.h b/inc/cvars.h
-index 61764eb..9495adb 100644
+index 61764eb..4d647b1 100644
 --- a/inc/cvars.h
 +++ b/inc/cvars.h
-@@ -245,6 +245,28 @@ inline ConVar cv_debug {
+@@ -245,6 +245,72 @@ inline ConVar cv_debug {
    }
  };
  
@@ -97,6 +116,50 @@ index 61764eb..9495adb 100644
 +    .bounded = true,
 +    .min = 0.0f,
 +    .max = 4.0f,
++  }
++};
++
++inline ConVar cv_ai_pace_t {
++  {
++    .name = "ai_pace_t",
++    .value = "0",
++    .info = "Pace of the terrorist bots: 0 is normal, 1 rushes without camping, 2 walks quietly after the first seconds.",
++    .bounded = true,
++    .min = 0.0f,
++    .max = 2.0f,
++  }
++};
++
++inline ConVar cv_ai_buy_t {
++  {
++    .name = "ai_buy_t",
++    .value = "0",
++    .info = "Purchase order for terrorist bots, reset every round: 0 waits for an order, 1 buys, 2 saves, 3 lets them decide. Needs ai_events.",
++    .bounded = true,
++    .min = 0.0f,
++    .max = 3.0f,
++  }
++};
++
++inline ConVar cv_ai_buy_ct {
++  {
++    .name = "ai_buy_ct",
++    .value = "0",
++    .info = "Purchase order for counter-terrorist bots, reset every round: 0 waits for an order, 1 buys, 2 saves, 3 lets them decide. Needs ai_events.",
++    .bounded = true,
++    .min = 0.0f,
++    .max = 3.0f,
++  }
++};
++
++inline ConVar cv_ai_hold_ct {
++  {
++    .name = "ai_hold_ct",
++    .value = "-1",
++    .info = "Number of counter-terrorist bots defending bomb site 1, the others defend site 2. Minus one lets the bots decide.",
++    .bounded = true,
++    .min = -1.0f,
++    .max = 32.0f,
 +  }
 +};
 +
@@ -127,12 +190,52 @@ index 9104bd5..f6b1d2b 100644
  
  namespace bot {
  
+diff --git a/src/behavior.cpp b/src/behavior.cpp
+index d148f6f..fa46984 100644
+--- a/src/behavior.cpp
++++ b/src/behavior.cpp
+@@ -490,6 +490,13 @@ void Bot::CheckMsgQueue () {
+     }
+ 
+     buy_pending_ = false;
++
++    // the external commander has not decided about purchases yet
++    if (commander.IsBuyHeld (team_)) {
++      next_buy_timer_.start (0.2f);
++      PushMsgQueue (Msg::Buy);
++      return;
++    }
+     next_buy_timer_.start (rg (0.5f, 1.3f));
+ 
+     // if freezetime is very low do not delay the buy process
+@@ -499,7 +506,7 @@ void Bot::CheckMsgQueue () {
+     }
+ 
+     // if bot buying is off then no need to buy
+-    if (!cv_botbuy) {
++    if (!cv_botbuy || commander.IsSaving (team_)) {
+       buy_state_ = BuyState::Done;
+     }
+ 
+diff --git a/src/buying.cpp b/src/buying.cpp
+index 016f01a..dccf38a 100644
+--- a/src/buying.cpp
++++ b/src/buying.cpp
+@@ -548,7 +548,7 @@ void Bot::BuyWeapons () {
+   }
+ 
+   // economics flag
+-  if (bots.GetTeamEconomics (team_)) {
++  if (bots.GetTeamEconomics (team_) || commander.IsBuyOrdered (team_)) {
+     ctx |= BuyContext::HasGoodEconomics;
+   }
+ 
 diff --git a/src/commander.cpp b/src/commander.cpp
 new file mode 100644
-index 0000000..36f75af
+index 0000000..eb61e9a
 --- /dev/null
 +++ b/src/commander.cpp
-@@ -0,0 +1,152 @@
+@@ -0,0 +1,249 @@
 +//
 +// External tactical commander, see commander.h
 +//
@@ -161,9 +264,25 @@ index 0000000..36f75af
 +  }
 +}
 +
-+int Commander::GetOrder () const {
-+  const int order = cv_ai_site_t.As<int> ();
-+  return order >= 1 && order <= site_count_ ? order : 0;
++int Commander::GetOrder (const Bot *bot) const {
++  if (bot->team_ == Team::Terrorist) {
++    const int order = cv_ai_site_t.As<int> ();
++    return order >= 1 && order <= site_count_ ? order : 0;
++  }
++  const int first_site = cv_ai_hold_ct.As<int> ();
++
++  if (bot->team_ != Team::CT || first_site < 0 || site_count_ < 2) {
++    return 0;
++  }
++  int rank = 0;
++
++  // dead bots keep their place, so nobody switches the site when a teammate dies
++  for (const auto &other : bots) {
++    if (other.team_ == Team::CT && other.Index () < bot->Index ()) {
++      ++rank;
++    }
++  }
++  return rank < first_site ? 1 : 2;
 +}
 +
 +int Commander::NearestSite (const ystl::Vector &origin) const {
@@ -181,10 +300,8 @@ index 0000000..36f75af
 +  return nearest;
 +}
 +
-+int Commander::PickNode () const {
-+  const int order = GetOrder ();
-+
-+  if (order == 0) {
++int Commander::PickNode (int site) const {
++  if (site < 1 || site > site_count_) {
 +    return kInvalidNodeIndex;
 +  }
 +  int picked = kInvalidNodeIndex;
@@ -192,19 +309,83 @@ index 0000000..36f75af
 +
 +  // reservoir sampling, every node of the site is equally likely
 +  for (const auto &point : graph.GetPoints (PointType::Goal)) {
-+    if (graph.Exists (point) && NearestSite (graph[point].origin) == order - 1 && ystl::rg (0, seen++) == 0) {
++    if (graph.Exists (point) && NearestSite (graph[point].origin) == site - 1 && ystl::rg (0, seen++) == 0) {
 +      picked = point;
 +    }
 +  }
 +  return picked;
 +}
 +
-+bool Commander::IsAtOrderedSite (const ystl::Vector &origin) const {
-+  return GetOrder () != 0 && GetOrderedOrigin ().distance_sq (origin) < ystl::sqrf (kSiteRadius);
++bool Commander::IsAtSite (int site, const ystl::Vector &origin) const {
++  return site >= 1 && site <= site_count_ && GetSiteOrigin (site).distance_sq (origin) < ystl::sqrf (kSiteRadius);
 +}
 +
-+const ystl::Vector &Commander::GetOrderedOrigin () const {
-+  return sites_[ystl::max (GetOrder (), 1) - 1];
++const ystl::Vector &Commander::GetSiteOrigin (int site) const {
++  return sites_[ystl::clamp (site, 1, kMaxSites) - 1];
++}
++
++int Commander::GetBuyOrder (Team team) const {
++  if (!cv_ai_events || (team != Team::Terrorist && team != Team::CT)) {
++    return 3;
++  }
++  return team == Team::Terrorist ? cv_ai_buy_t.As<int> () : cv_ai_buy_ct.As<int> ();
++}
++
++bool Commander::IsBuyHeld (Team team) const {
++  return GetBuyOrder (team) == 0 && game.Time () < buy_hold_until_;
++}
++
++bool Commander::IsBuyOrdered (Team team) const {
++  return GetBuyOrder (team) == 1;
++}
++
++bool Commander::IsSaving (Team team) const {
++  return GetBuyOrder (team) == 2;
++}
++
++bool Commander::IsRushing (Team team) const {
++  return team == Team::Terrorist && cv_ai_pace_t.As<int> () == 1 && !game_state.IsBombPlanted ();
++}
++
++bool Commander::IsSneaking (Team team) const {
++  return team == Team::Terrorist && cv_ai_pace_t.As<int> () == 2 && !game_state.IsBombPlanted () &&
++         game_state.GetRoundStartTime () + kSlowPaceDelay < game.Time ();
++}
++
++void Commander::EmitLoadout () const {
++  for (const auto team : { Team::Terrorist, Team::CT }) {
++    int alive = 0;
++    int primaries = 0;
++    int money = 0;
++
++    for (const auto &bot : bots) {
++      if (bot.is_alive_ && bot.team_ == team) {
++        ++alive;
++        primaries += bot.HasPrimaryWeapon () ? 1 : 0;
++        money += bot.money_amount_;
++      }
++    }
++    Emit (ystl::strings.format ("{\"event\":\"loadout\",\"team\":\"%s\",\"alive\":%d,\"primaries\":%d,\"money\":%d}",
++      team == Team::Terrorist ? "T" : "CT", alive, primaries, money));
++  }
++}
++
++void Commander::EmitDefence () const {
++  int near[kMaxSites] {};
++  int alive = 0;
++
++  for (const auto &bot : bots) {
++    if (!bot.is_alive_ || bot.team_ != Team::CT) {
++      continue;
++    }
++    ++alive;
++    const int site = NearestSite (bot.pev->origin);
++
++    if (site >= 0 && sites_[site].distance_sq (bot.pev->origin) < ystl::sqrf (kDefenceRadius)) {
++      ++near[site];
++    }
++  }
++  Emit (ystl::strings.format ("{\"event\":\"defence\",\"alive\":%d,\"near\":[%d,%d]}", alive, near[0], near[1]));
 +}
 +
 +void Commander::EmitRoundStart () const {
@@ -245,7 +426,8 @@ index 0000000..36f75af
 +      continue;
 +    }
 +    entered_mask_ |= bit;
-+    Emit (ystl::strings.format ("{\"event\":\"site_entered\",\"site\":%d,\"c4\":%s}", site + 1, bot.has_c4_ ? "true" : "false"));
++    Emit (ystl::strings.format ("{\"event\":\"site_entered\",\"site\":%d,\"c4\":%s,\"time\":%d}", site + 1, bot.has_c4_ ? "true" : "false",
++      static_cast<int> (game.Time () - game_state.GetRoundStartTime ())));
 +  }
 +}
 +
@@ -258,10 +440,18 @@ index 0000000..36f75af
 +  if (!ystl::fequal (round_start, seen_round_start_)) {
 +    seen_round_start_ = round_start;
 +    snapshot_time_ = game.Time () + kSnapshotDelay;
++    loadout_time_ = round_start + kLoadoutDelay;
++    defence_time_ = round_start + kDefenceDelay;
++    buy_hold_until_ = game.Time () + kBuyHoldTime;
 +    entered_mask_ = 0;
 +    bomb_was_planted_ = false;
 +
 +    FindSites ();
++
++    if (cv_ai_events) {
++      cv_ai_buy_t.Set (0);
++      cv_ai_buy_ct.Set (0);
++    }
 +  }
 +
 +  if (!cv_ai_events) {
@@ -271,6 +461,16 @@ index 0000000..36f75af
 +  if (snapshot_time_ > 0.0f && snapshot_time_ <= game.Time ()) {
 +    snapshot_time_ = 0.0f;
 +    EmitRoundStart ();
++  }
++
++  if (loadout_time_ > 0.0f && loadout_time_ <= game.Time ()) {
++    loadout_time_ = 0.0f;
++    EmitLoadout ();
++  }
++
++  if (defence_time_ > 0.0f && defence_time_ <= game.Time ()) {
++    defence_time_ = 0.0f;
++    EmitDefence ();
 +  }
 +  const bool planted = game_state.IsBombPlanted ();
 +
@@ -300,14 +500,15 @@ index 252c197..fc54c3a 100644
    vistab.Rebuild ();
  
 diff --git a/src/navigate.cpp b/src/navigate.cpp
-index c2b24aa..3995756 100644
+index c2b24aa..491926f 100644
 --- a/src/navigate.cpp
 +++ b/src/navigate.cpp
-@@ -50,11 +50,25 @@ int Bot::FindBestGoal () {
+@@ -50,11 +50,35 @@ int Bot::FindBestGoal () {
  
    // chooses a destination (goal) node for a bot
    if (team_ == Team::Terrorist && game.MapIs (MapFlags::Demolition)) {
-+    const int ordered = game_state.IsBombPlanted () ? kInvalidNodeIndex : commander.PickNode ();
++    const int site = commander.GetOrder (this);
++    const int ordered = game_state.IsBombPlanted () ? kInvalidNodeIndex : commander.PickNode (site);
 +
 +    // the carrier must not settle for the wrong site when crossing it
 +    if (has_c4_ && graph.Exists (ordered)) {
@@ -321,16 +522,25 @@ index c2b24aa..3995756 100644
 +
 +    if (graph.Exists (ordered)) {
 +      // escorts hold the site once they got there
-+      if (commander.IsAtOrderedSite (pev->origin)) {
-+        return chosen_goal_index_ = FindDefendNode (commander.GetOrderedOrigin ());
++      if (commander.IsAtSite (site, pev->origin)) {
++        return chosen_goal_index_ = FindDefendNode (commander.GetSiteOrigin (site));
 +      }
++      return chosen_goal_index_ = ordered;
++    }
++  }
++
++  // ordered defenders go to a goal node of their site and camp around it from there
++  if (team_ == Team::CT && game.MapIs (MapFlags::Demolition) && !game_state.IsBombPlanted ()) {
++    const int ordered = commander.PickNode (commander.GetOrder (this));
++
++    if (graph.Exists (ordered)) {
 +      return chosen_goal_index_ = ordered;
 +    }
    }
  
    // path finding behavior depending on map type
 diff --git a/src/tasks.cpp b/src/tasks.cpp
-index 2222fca..fc1dc3c 100644
+index 2222fca..91dd792 100644
 --- a/src/tasks.cpp
 +++ b/src/tasks.cpp
 @@ -346,6 +346,16 @@ void Bot::TaskNormal () {
@@ -338,8 +548,8 @@ index 2222fca..fc1dc3c 100644
    const int debug_goal = cv_debug_goal.As<int> ();
  
 +  // a new site order invalidates the goal chosen before it
-+  if (team_ == Team::Terrorist && ai_order_ != commander.GetOrder ()) {
-+    ai_order_ = commander.GetOrder ();
++  if (const int order = commander.GetOrder (this); ai_order_ != order) {
++    ai_order_ = order;
 +
 +    if (ai_order_ != 0 && !game_state.IsBombPlanted ()) {
 +      ClearSearchNodes ();
@@ -350,3 +560,34 @@ index 2222fca..fc1dc3c 100644
    // user forced a node as a goal?
    if (graph.Exists (debug_goal)) {
      if (Task ()->data != debug_goal) {
+@@ -437,7 +447,7 @@ void Bot::TaskNormal () {
+     }
+ 
+     // reached node is a camp node
+-    if (has_flag (path_flags_, NodeFlag::Camp) && !game.Is (GameFlags::CSDM) && cv_camping_allowed && !IsKnifeMode ()) {
++    if (has_flag (path_flags_, NodeFlag::Camp) && !game.Is (GameFlags::CSDM) && cv_camping_allowed && !IsKnifeMode () && !commander.IsRushing (team_)) {
+       const bool allowed_camp_weapon =
+         HasPrimaryWeapon () || HasShield () || (HasSecondaryWeapon () && !HasPrimaryWeapon () && num_friends_left_ > game.MaxClients () / 6);
+ 
+@@ -582,7 +592,7 @@ void Bot::TaskNormal () {
+     // remember index
+     Task ()->data = dest_index;
+ 
+-    auto pst = path_type_;
++    auto pst = commander.IsRushing (team_) ? FindPathType::Fast : path_type_;
+ 
+     // override with fast path
+     if (game.MapIs (MapFlags::Demolition) && game_state.IsBombPlanted ()) {
+@@ -602,7 +612,11 @@ void Bot::TaskNormal () {
+   }
+   const float shift_speed = GetShiftSpeed ();
+ 
+-  if ((!ystl::fzero (move_speed_) && move_speed_ > shift_speed) && (cv_walking_allowed && mp_footsteps) &&
++  // ordered to approach quietly, GetShiftSpeed returns full speed when walking is unsafe
++  if (commander.IsSneaking (team_) && move_speed_ > shift_speed && !ShouldRushEndgameTime ()) {
++    move_speed_ = shift_speed;
++  }
++  else if (!commander.IsRushing (team_) && (!ystl::fzero (move_speed_) && move_speed_ > shift_speed) && (cv_walking_allowed && mp_footsteps) &&
+       rg.chance (ystl::max (25, Skill ())) && (heard_sound_timer_.less_than (6.0f) || has_flag (states_, Sense::HearingEnemy)) &&
+       NumEnemiesNear (pev->origin, 1024.0f) >= 1 && !IsKnifeMode () && !game_state.IsBombPlanted ()) {
+ 
