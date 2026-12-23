@@ -45,27 +45,41 @@ Sources live in `third_party/`, build output in `build/`, the playable tree in
 `yapb-ai-commander.patch` adds console variables to YaPB:
 
 - `yb_ai_events 1` prints `AI_EVENT {json}` lines on the server console:
-  `round_start`, `loadout`, `defence`, `site_entered` and `bomb_planted`.
+  `round_start`, `snapshot`, `loadout`, `defence`, `contact`, `site_entered` and
+  `bomb_planted`. `yb_ai_query 1` asks for a `snapshot`.
 - `yb_ai_site_t N` sends the terrorists to bomb site N as numbered in
   `round_start`, `0` lets the bots decide. It can change mid-round.
+- `yb_ai_decoy_t N` sends N terrorists without the bomb to the other site.
 - `yb_ai_pace_t`: 0 normal, 1 rush, 2 walk quietly.
 - `yb_ai_hold_ct N`: N counter-terrorists defend site 1, the others site 2,
-  `-1` lets the bots decide.
-- `yb_ai_buy_t`, `yb_ai_buy_ct`: 0 wait for an order (at most 8 seconds), 1 buy,
-  2 save, 3 own judgement. Reset every round.
+  `-1` lets the bots decide. It can change mid-round.
+- `yb_ai_buy_t`, `yb_ai_buy_ct`: 0 wait for an order (at most 2.5 seconds), 1 buy,
+  2 save, 3 own judgement.
+- `yb_ai_plan_t`, `yb_ai_plan_ct`: text shown to the humans of that team.
 
-`commander.py` starts a match and gives each team its own LLM captain through the
-`claude` CLI (default model `claude-haiku-5-5`). A captain sees the own money, the
-score and earlier rounds, never the current plan of the enemy. Orders go through
-rcon on localhost. If an answer fails or an optional `--max-requests` is reached,
-the bots decide on their own.
+All orders are reset at every round start.
 
-    python3 commander.py --play --port 27015     # join the match
-    python3 commander.py --seconds 100           # bots only, no window
-    python3 commander.py --seconds 100 --ai T    # only the terrorists are led
+`commander.py` starts a match and gives each team a captain: `llm` (the `claude`
+CLI, default model `claude-haiku-5-5`), `policy` (a learned strategy), `random` or
+`none`. The next round is planned as soon as the previous one is over, so the
+orders are there when the round starts. A captain never sees the current plan of
+the enemy. Orders go through rcon on localhost. Without a plan the bots decide.
 
-`--force` sets fixed plans instead of asking the LLM. Keep a freeze time: with
-`--freezetime 0` the bots hardly buy anything after the first round.
+    python3 commander.py --play --port 27015       # join the match
+    python3 commander.py --seconds 100             # bots only, no window
+    python3 commander.py --seconds 100 --ct none   # only the terrorists are led
+
+## Learning
+
+`learn.py` lets the bots play against themselves on many servers, faster than real
+time, and computes the mixed strategy the enemy can exploit least. It learns which
+team plans win, not aiming or movement. Raw results are in `build/learn/`, the
+strategy is written to `policy.json`.
+
+    python3 learn.py train --hours 4
+    python3 learn.py eval --hours 1                # learned against unguided bots
+    python3 learn.py eval --llm --hours 0.5 --servers 12
+    python3 learn.py report
 
 `--play` uses a separate copy of `run/` in `play/`, so rebuilding does not touch
 a running game: `cp -Rc run play`.

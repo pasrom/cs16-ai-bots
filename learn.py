@@ -1,0 +1,212 @@
+#!/usr/bin/env python3
+"""Learn which plans win, by letting the bots play against themselves.
+
+Many dedicated servers run at the same time. Both captains draw their plans from
+a policy file. After every generation the win rate of each plan pair is estimated
+from all recorded rounds, and a mixed strategy is computed that the other side
+cannot exploit (fictitious play on the estimated matrix). A share of uniform
+exploration keeps every pair measured.
+
+    learn.py train --hours 4 --servers 24
+    learn.py eval  --hours 1 --servers 24
+    learn.py eval --llm --hours 0.5 --servers 12
+    learn.py report
+"""
+import argparse
+import itertools
+import json
+import os
+import random
+import subprocess
+import sys
+import time
+from collections import defaultdict
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+OUT = ROOT / "build" / "learn"
+POLICY = ROOT / "policy.json"
+EXPLORE = 0.35
+PRIOR = 4  # pseudo rounds pulling a rarely played pair to its row and column average
+
+PLANS = {
+    "T": [{"site": s, "tactic": t, "buy": "own"} for s in (1, 2) for t in ("default", "rush", "slow", "fake")],
+    "CT": [{"first": n, "rotate": r, "buy": "own"} for n in range(6) for r in (True, False)],
+}
+
+
+def key(team, plan):
+    return (plan["site"], plan["tactic"]) if team == "T" else (plan["first"], plan.get("rotate", True))
+
+
+KEYS = {team: [key(team, p) for p in plans] for team, plans in PLANS.items()}
+
+
+def rows(name):
+    path = OUT / name
+    if not path.exists():
+        return []
+    good = []
+    for line in path.read_text().splitlines():
+        try:
+            good.append(json.loads(line))
+        except json.JSONDecodeError:
+            pass  # a server was stopped while writing
+    return good
+
+
+def matrix(data):
+    """Estimated chance that the terrorists win, smoothed, plus the round counts."""
+    wins, count = defaultdict(float), defaultdict(int)
+    for r in data:
+        if r["plan"]["T"] and r["plan"]["CT"] and r["bots"] == {"T": 5, "CT": 5}:
+            cell = key("T", r["plan"]["T"]), key("CT", r["plan"]["CT"])
+            wins[cell] += r["winner"] == "T"
+            count[cell] += 1
+    total = sum(count.values())
+    mean = sum(wins.values()) / total if total else 0.5
+
+    def average(index, k):
+        n = sum(c for cell, c in count.items() if cell[index] == k)
+        return (sum(w for cell, w in wins.items() if cell[index] == k) + 10 * mean) / (n + 10)
+
+    t_avg = {k: average(0, k) for k in KEYS["T"]}
+    ct_avg = {k: average(1, k) for k in KEYS["CT"]}
+    value = {}
+    for t, ct in itertools.product(KEYS["T"], KEYS["CT"]):
+        guess = min(max(t_avg[t] + ct_avg[ct] - mean, 0.02), 0.98)
+        value[t, ct] = (wins[t, ct] + PRIOR * guess) / (count[t, ct] + PRIOR)
+    return value, count, mean
+
+
+def solve(value, steps=20000):
+    """Fictitious play on the zero-sum game, returns both mixtures and the game value."""
+    t_sum, ct_sum = dict.fromkeys(KEYS["T"], 0.0), dict.fromkeys(KEYS["CT"], 0.0)
+    t_n, ct_n = dict.fromkeys(KEYS["T"], 0), dict.fromkeys(KEYS["CT"], 0)
+    t = KEYS["T"][0]
+    for _ in range(steps):
+        t_n[t] += 1
+        for ct in ct_sum:
+            ct_sum[ct] += value[t, ct]
+        ct = min(ct_sum, key=ct_sum.get)
+        ct_n[ct] += 1
+        for k in t_sum:
+            t_sum[k] += value[k, ct]
+        t = max(t_sum, key=t_sum.get)
+    mix_t = {k: n / steps for k, n in t_n.items()}
+    mix_ct = {k: n / steps for k, n in ct_n.items()}
+    return mix_t, mix_ct, sum(mix_t[a] * mix_ct[b] * v for (a, b), v in value.items())
+
+
+def write_policy(path, mix_t, mix_ct, explore):
+    policy = {}
+    for team, mix in (("T", mix_t), ("CT", mix_ct)):
+        policy[team] = [{"plan": p, "weight": round((1 - explore) * mix[k] + explore / len(KEYS[team]), 4)}
+                        for p, k in zip(PLANS[team], KEYS[team])]
+        policy[team] = [o for o in policy[team] if o["weight"] >= 0.01]
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(policy, indent=1) + "\n")
+    os.replace(temporary, path)
+
+
+def play(jobs, seconds, record, base_port, speed):
+    """Run one match per job at the same time. A job is (map, captain T, captain CT, policy, tag)."""
+    running = []
+    for i, (map_name, t, ct, policy, tag) in enumerate(jobs):
+        cmd = ["nice", sys.executable, str(ROOT / "commander.py"), "--quiet", "--port", str(base_port + i),
+               "--map", map_name, "--t", t, "--ct", ct, "--seconds", str(seconds), "--record", str(OUT / record),
+               "--tag", tag, "--speed", str(speed)] + (["--policy", str(policy)] if policy else [])
+        log = open(OUT / "servers.log", "a")
+        running.append(subprocess.Popen(cmd, stdout=log, stderr=log, stdin=subprocess.DEVNULL))
+        time.sleep(0.3)  # spread the start-up load
+    return [p.wait() for p in running]
+
+
+def show(value, count, mean, mix_t, mix_ct, game):
+    print(f"rounds {sum(count.values())}, terrorists won {mean:.1%}, value of the learned game {game:.1%}")
+    for team, mix, index in (("T", mix_t, 0), ("CT", mix_ct, 1)):
+        for k, share in sorted(mix.items(), key=lambda x: -x[1]):
+            n = sum(c for cell, c in count.items() if cell[index] == k)
+            other = mix_ct if index == 0 else mix_t
+            worth = sum(w * value[(k, o) if index == 0 else (o, k)] for o, w in other.items())
+            print(f"  {team:2} {str(k):18} share {share:5.1%}  T wins {worth:5.1%} against the learned enemy, {n} rounds")
+
+
+def train(args):
+    end = time.time() + args.hours * 3600
+    working = OUT / "explore-policy.json"
+    generation = 0
+    while time.time() + args.seconds < end + 60:
+        value, count, mean = matrix(rows("train.jsonl"))
+        mix_t, mix_ct, game = solve(value)
+        write_policy(working, mix_t, mix_ct, 1.0 if sum(count.values()) < 300 else EXPLORE)
+        codes = play([(args.map, "policy", "policy", working, f"g{generation}")] * args.servers,
+                     args.seconds, "train.jsonl", args.port, args.speed)
+        failed = sum(c != 0 for c in codes)
+        generation += 1
+        value, count, mean = matrix(rows("train.jsonl"))
+        mix_t, mix_ct, game = solve(value)
+        write_policy(POLICY, mix_t, mix_ct, 0.0)
+        print(time.strftime("%H:%M"), f"generation {generation}, failed servers {failed}", flush=True)
+        show(value, count, mean, mix_t, mix_ct, game)
+        sys.stdout.flush()
+        if failed > args.servers // 2:
+            sys.exit("too many servers failed, see build/learn/servers.log")
+
+
+def interval(matches):
+    """Terrorist win rate with a 95 % interval, resampling whole matches."""
+    rate = lambda ms: sum(w for w, _ in ms) / max(sum(n for _, n in ms), 1)
+    samples = sorted(rate(random.choices(matches, k=len(matches))) for _ in range(2000))
+    return rate(matches), samples[50], samples[1949]
+
+
+def evaluate(args):
+    # the LLM answers in real time, so its matches cannot run faster
+    pairs = [("llm", "none"), ("none", "llm")] if args.llm else [
+        ("none", "none"), ("policy", "none"), ("none", "policy"), ("policy", "policy")]
+    speed = 1 if args.llm else args.speed
+    end = time.time() + args.hours * 3600
+    batch = 0
+    while time.time() + args.seconds < end + 60:
+        jobs = [(args.map, t, ct, POLICY, f"{int(end)}-b{batch}-{i}") for i, (t, ct) in
+                zip(range(args.servers), itertools.cycle(pairs[batch % len(pairs):] + pairs[:batch % len(pairs)]))]
+        codes = play(jobs, args.seconds, "eval.jsonl", args.port, speed)
+        batch += 1
+        print(time.strftime("%H:%M"), f"batch {batch}, failed servers {sum(c != 0 for c in codes)}", flush=True)
+    report(args)
+
+
+def report(_args):
+    data = rows("train.jsonl")
+    if data:
+        value, count, mean = matrix(data)
+        show(value, count, mean, *solve(value))
+    groups = defaultdict(lambda: defaultdict(lambda: [0, 0]))
+    for r in rows("eval.jsonl"):
+        cell = groups[r["sources"]["T"], r["sources"]["CT"]][r["tag"]]
+        cell[0] += r["winner"] == "T"
+        cell[1] += 1
+    for (t, ct), tags in sorted(groups.items()):
+        rate, low, high = interval([tuple(c) for c in tags.values()])
+        print(f"T {t:7} against CT {ct:7}: terrorists win {rate:.1%} (95 % interval {low:.1%} to {high:.1%}), "
+              f"{sum(n for _, n in tags.values())} rounds in {len(tags)} matches")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("mode", choices=["train", "eval", "report"])
+    ap.add_argument("--hours", type=float, default=1)
+    ap.add_argument("--servers", type=int, default=24)
+    ap.add_argument("--seconds", type=int, default=900, help="length of one match")
+    ap.add_argument("--map", default="de_dust2")
+    ap.add_argument("--port", type=int, default=28000)
+    ap.add_argument("--speed", type=int, default=4, help="game seconds per real second")
+    ap.add_argument("--llm", action="store_true", help="eval: LLM captains against unguided bots, in real time")
+    args = ap.parse_args()
+    OUT.mkdir(parents=True, exist_ok=True)
+    {"train": train, "eval": evaluate, "report": report}[args.mode](args)
+
+
+if __name__ == "__main__":
+    main()

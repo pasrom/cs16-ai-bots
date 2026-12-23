@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Run a bot match in which each team is led by its own LLM captain.
+"""Run a bot match in which each team is led by a captain.
 
-Reads AI_EVENT json lines from the game output and answers through rcon on
-localhost. When the LLM fails or the request budget is used up, the bots decide
-on their own.
+A captain is an LLM, a learned policy file or a fixed plan. It plans the next
+round as soon as the previous one is over, so the orders are ready when the round
+starts. Events are read from the game output, orders go through rcon on localhost.
+Without a plan the bots decide on their own.
 """
 import argparse
 import json
@@ -25,39 +26,45 @@ RESULTS = {
     "Bomb_Defused": ("CT", "bomb defused"),
     "Target_Saved": ("CT", "time ran out"),
 }
+WIN_MONEY = {"CTs eliminated": 3250, "bomb exploded": 3500, "terrorists eliminated": 3250,
+             "bomb defused": 3250, "time ran out": 3250}
 # Bomb site letters by approximate position, the map data has no letters.
 SITE_LABELS = {"de_dust2": {"A": (1151, 2463), "B": (-1537, 2687)}}
 
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+# Anchored to the line start, chat lines carry the player name there.
+EVENT = re.compile(r"^\[\d\d:\d\d:\d\d\] AI_EVENT (\{.*\})\s*$")
+RESULT = re.compile(r'^\[\d\d:\d\d:\d\d\] [\d/]+ - [\d:]+: Team "\w+" triggered "(%s)"' % "|".join(RESULTS))
+
 PROMPTS = {"T": """You are the captain of the terrorist team in Counter-Strike 1.6.
-At the start of every round you give your whole team one plan.
+You plan the next round for your whole team.
 site: the bomb site you really want to take.
 tactic:
 - rush: full speed, no stops, hits before the defence is set up
 - slow: walk quietly after leaving the spawn, takes much longer
-- fake: head for the other site first, then turn to your site after a few seconds
+- fake: two bots show up at the other site to draw the defence away, the rest walks quietly to your site
 - default: no special pace
 buy: "buy" or "save". Saving means no purchases at all, only pistols. It pays off when most
-of the team cannot afford a rifle (about 2500 plus armour) and would be able to next round.
-In the first round everyone has 800, buy there.
-Learn from earlier rounds: repeat what works, drop what fails. Alternating sites every round is
-predictable, so attacking the same site twice in a row is often right. Use the dice roll to
-break ties instead of defaulting to a switch.
+of the team cannot afford a rifle (about 2500 plus armour) and would be able to a round later.
+Learn from the statistics and the earlier rounds: repeat what works, drop what fails. Switching the
+site every round is as predictable as never switching. Only state reasons the data supports.
 Answer with exactly one line of JSON and nothing else:
 {"site": "<one of the offered sites>", "tactic": "rush|slow|fake|default", "buy": "buy|save", "reason": "<at most 12 words>"}""",
 "CT": """You are the captain of the counter-terrorist team in Counter-Strike 1.6.
-At the start of every round you spread your bots over the bomb sites. They camp at their site
-and only leave it once the bomb is planted.
+You plan the next round: how your bots are spread over the bomb sites at the start.
+Once two attackers are seen near a site, all but one bot move there on their own.
 defenders: number of bots per site, together exactly your number of bots.
 buy: "buy" or "save". Saving means no purchases at all, only pistols. It pays off when most
-of the team cannot afford a rifle (about 3000 plus armour) and would be able to next round.
-In the first round everyone has 800, buy there.
-Look for patterns in the attacks of earlier rounds and stack the site you expect, but an empty
-site is a gift to the enemy. Use the dice roll to break ties and to stay unpredictable.
+of the team cannot afford a rifle (about 3000 plus armour) and would be able to a round later.
+Learn from the statistics and the earlier rounds. Look for patterns in the attacks, but an empty
+site is a gift to the enemy. Only state reasons the data supports.
 Answer with exactly one line of JSON and nothing else:
 {"defenders": {"<site>": <number>, "<site>": <number>}, "buy": "buy|save", "reason": "<at most 12 words>"}"""}
 PACE = {"default": 0, "fake": 0, "rush": 1, "slow": 2}
 BUY = {"buy": 1, "save": 2, "own": 3}
-FAKE_SECONDS = 9  # time spent running towards the wrong site
+DECOYS = 2
+FAKE_SECONDS = 40  # the decoys join the attack at the latest this long after the round went live
+ROTATE_CONTACTS = 2  # attackers seen near a site before the defence moves there
 
 
 def label_sites(event):
@@ -84,141 +91,274 @@ def ask_claude(system, prompt, model, timeout):
     return json.loads(re.search(r"\{.*\}", reply["result"], re.S)[0])
 
 
+def random_plan(team):
+    """Opening plan, also the exploration step of the learner. Sites are 1-based numbers."""
+    if team == "T":
+        return {"site": random.choice([1, 2]), "tactic": random.choice(list(PACE)), "buy": "buy"}
+    return {"first": random.choice([2, 3]), "buy": "buy"}
+
+
+def parse_answer(team, answer, labels, bots):
+    """Turn an LLM answer into a plan, raise on anything unusable."""
+    by_label = {label.upper(): number for number, label in labels.items()}
+    buy = str(answer["buy"]).strip().lower()
+    BUY[buy]
+    if team == "T":
+        tactic = str(answer["tactic"]).strip().lower()
+        PACE[tactic]
+        return {"site": by_label[str(answer["site"]).strip().upper()], "tactic": tactic, "buy": buy}
+    counts = {by_label[str(k).strip().upper()]: int(v) for k, v in answer["defenders"].items()}
+    first = counts[1] if 1 in counts else bots - counts[2]
+    return {"first": min(max(first, 0), bots), "buy": buy}
+
+
 class Commander:
     def __init__(self, args):
         self.args = args
-        self.freezetime = args.freezetime
         self.password = secrets.token_hex(12)
-        self.lock = threading.Lock()
-        self.round = 0
-        self.order = 0
-        self.labels = {}
-        self.history = []  # finished rounds
-        self.current = None  # round being played
+        self.lock = threading.RLock()
+        self.sources = {"T": args.t, "CT": args.ct}
+        self.policy = json.loads(Path(args.policy).read_text()) if args.policy else {}
         self.requests = 0
+        self.closing = False
+        self.reset_match("")
+
+    def reset_match(self, map_name):
+        self.map = map_name
+        self.round = 0
+        self.labels = {}
+        self.history = []
+        self.current = None  # round being played
+        self.pending = {}  # plans for the next round, team -> plan or None while the LLM thinks
         self.score = {"T": 0, "CT": 0}
+        self.losses = {"T": 0, "CT": 0}
+
+    def played(self):
+        """Game seconds since the start of the round, freeze time included."""
+        return (time.monotonic() - self.current["started"]) * self.args.speed
 
     def say(self, text):
-        print(f"round {self.round}: {text}", flush=True)
+        if not self.args.quiet:
+            print(f"round {self.round}: {text}", flush=True)
 
     def rcon(self, command):
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
             sock.sendto(b"\xff\xff\xff\xff" + f"rcon {self.password} {command}\n".encode(),
                         ("127.0.0.1", self.args.port))
 
-    def set_order(self, site):
-        self.order = site
-        self.rcon(f"yb_ai_site_t {site}")
+    def describe(self, team, plan, bots):
+        if plan is None:
+            return "no order"
+        if team == "T":
+            return f"{plan['tactic']} {self.labels[plan['site']]}, {plan['buy']}"
+        return f"{plan['first']} on {self.labels[1]} and {bots - plan['first']} on {self.labels[2]}, {plan['buy']}"
 
-    def prompt(self, event, team):
-        own = [b for b in event["bots"] if b["team"] == team]
-        lines = [f"Map: {event['map']}. Sites: {', '.join(self.labels.values())}.",
+    def prompt(self, team, players):
+        last = self.history[-1]
+        won = last["winner"] == team
+        income = WIN_MONEY[last["how"]] if won else min(1400 + 500 * (self.losses[team] - 1), 3400)
+        own = [p for p in players if p["team"] == team]
+        bots = [p for p in own if not p["human"]]
+        enemies = len(players) - len(own)
+        lines = [f"Map: {self.map}. Sites: {', '.join(self.labels.values())}.",
                  f"Score: terrorists {self.score['T']}, counter-terrorists {self.score['CT']}.",
-                 f"Your bots: {len(own)}, money: {', '.join(str(b['money']) for b in own)}.",
-                 f"Enemy bots: {len(event['bots']) - len(own)}. Dice roll: {random.randint(1, 100)}.",
-                 "Earlier rounds, oldest first:"]
+                 f"Your bots: {len(bots)}" + (f", plus {len(own) - len(bots)} human who moves freely" if len(own) > len(bots) else "") + ".",
+                 f"Expected money per bot next round: {', '.join(str(min(p['money'] + income, 16000)) for p in bots)}.",
+                 f"Your bots that keep a rifle: {sum(p['primary'] for p in bots)}. Enemies: {enemies}.",
+                 "Statistics per site:"]
+        for label in self.labels.values():
+            hits = [r for r in self.history if (r["target"] if team == "T" else r["attacked"]) == label]
+            wins = sum(r["winner"] == team for r in hits)
+            lines.append(f"- {label}: attacked {len(hits)} times, you won {wins}")
+        lines.append("Earlier rounds, oldest first:")
         for r in self.history[-8:]:
             # each captain knows the own plan and only what could be seen of the enemy
-            plan = r[team] or "no order"
-            seen = f", enemy attacked {r['attacked'] or 'neither site'}" if team == "CT" else ""
-            lines.append(f"- {plan}{seen}, bomb {'planted' if r['planted'] else 'not planted'}, "
-                         f"{r['winner']} won ({r['how']})")
-        if not self.history:
-            lines.append("- none")
+            seen = f", enemy seen attacking {r['attacked'] or 'neither site'}" if team == "CT" else ""
+            lines.append(f"- {r['text'][team]}{seen}, bomb {'planted' if r['planted'] else 'not planted'}, "
+                         f"{r['winner']} won ({r['how']}), survivors T {r['alive']['T']} CT {r['alive']['CT']}")
         return "\n".join(lines)
 
-    def decide(self, team, event, round_number):
+    def make_plan(self, team, round_number, players):
+        """Fill self.pending for the coming round. Blocks while an LLM is asked."""
+        source = self.sources[team]
+        bots = sum(p["team"] == team and not p["human"] for p in players)
         started = time.monotonic()
+        reason = ""
         try:
-            answer = self.args.force.get(team) or ask_claude(
-                PROMPTS[team], self.prompt(event, team), self.args.model, self.args.timeout)
-            buy = str(answer["buy"]).lower()
-            purchase = BUY[buy]
-            if team == "T":
-                site = next(n for n, label in self.labels.items() if label == str(answer["site"]).strip().upper())
-                tactic = str(answer["tactic"]).lower()
-                pace = PACE[tactic]
-                plan = f"{tactic} {self.labels[site]}, {buy}"
+            if source == "llm" and self.history:
+                with self.lock:
+                    text = self.prompt(team, players)
+                answer = ask_claude(PROMPTS[team], text, self.args.model, self.args.timeout)
+                plan = parse_answer(team, answer, self.labels, bots)
+                reason = f" after {time.monotonic() - started:.1f}s: {answer.get('reason', '')}"
+            elif source == "policy" and self.policy:
+                options = self.policy[team]
+                plan = dict(random.choices([o["plan"] for o in options], [o["weight"] for o in options])[0])
             else:
-                bots = sum(b["team"] == "CT" for b in event["bots"])
-                first = min(max(int(answer["defenders"][self.labels[1]]), 0), bots)
-                plan = f"{first} on {self.labels[1]} and {bots - first} on {self.labels[2]}, {buy}"
+                plan = random_plan(team)
         except Exception as error:  # any failure means: the bots decide
-            self.say(f"{team} no order, {type(error).__name__}: {str(error)[:120]}")
-            self.rcon(f"yb_ai_buy_{team.lower()} {BUY['own']}")
+            self.say(f"{team} no plan, {type(error).__name__}: {str(error)[:120]}")
             return
-        faking = False
         with self.lock:
-            if self.round != round_number or self.current is None:
-                print(f"round {round_number}: {team} answer came too late", flush=True)
+            if self.round > round_number:
+                print(f"{team} plan for round {round_number} came too late", flush=True)
                 return
-            self.current[team] = plan
-            self.rcon(f"yb_ai_buy_{team.lower()} {purchase}")
-            if team == "T":
-                self.rcon(f"yb_ai_pace_t {pace}")
-                faking = tactic == "fake" and len(self.labels) > 1
-                self.set_order(site % len(self.labels) + 1 if faking else site)
-            else:
-                self.rcon(f"yb_ai_hold_ct {first}")
-        self.say(f"{team} ORDER {plan}, after {time.monotonic() - started:.1f}s: {answer.get('reason', '')}")
-        if faking:
-            time.sleep(max(0, self.freezetime - (time.monotonic() - started)) + FAKE_SECONDS)
-            with self.lock:
-                if self.round == round_number and self.current and not self.current["planted"]:
-                    self.set_order(site)
-                    self.say(f"T fake over, turning to {self.labels[site]}")
+            self.pending[team] = plan
+            self.say(f"{team} PLAN for round {round_number}: {self.describe(team, plan, bots)}{reason}")
+            if self.round == round_number and self.current:
+                self.apply(team, late=True)
+
+    def apply(self, team, late=False):
+        """Send the pending plan of a team to the game. Call with the lock held."""
+        plan = self.pending.pop(team, None)
+        if plan is None or self.current["plan"][team] is not None:
+            return
+        bots = self.current["bots"][team]
+        if late and self.played() > 2:
+            plan["buy"] = "own"  # the bots have already bought on their own
+        self.current["plan"][team] = plan
+        self.current["text"][team] = self.describe(team, plan, bots)
+        side = team.lower()
+        self.rcon(f"yb_ai_buy_{side} {BUY[plan['buy']]}")
+        if team == "T":
+            self.current["target"] = self.labels[plan["site"]]
+            if plan["tactic"] == "fake":
+                self.rcon(f"yb_ai_decoy_t {DECOYS}")
+                timer = threading.Timer((self.args.freezetime + FAKE_SECONDS) / self.args.speed, self.end_fake, [self.round, self.map])
+                timer.daemon = True
+                timer.start()
+            self.rcon(f"yb_ai_pace_t {2 if plan['tactic'] == 'fake' else PACE[plan['tactic']]}")
+            self.rcon(f"yb_ai_site_t {plan['site']}")
+        else:
+            self.rcon(f"yb_ai_hold_ct {plan['first']}")
+        self.rcon(f'yb_ai_plan_{side} "Plan: {self.current["text"][team]}"')
+
+    def end_fake(self, round_number, map_name):
+        with self.lock:
+            if self.round == round_number and self.map == map_name and self.current and not self.current["fake_over"]:
+                self.current["fake_over"] = True
+                self.rcon("yb_ai_decoy_t 0")
+                self.rcon("yb_ai_pace_t 1")
+                self.say("T decoys join the attack")
+
+    def rotate(self, site):
+        """Move the defence to an attacked site, one bot stays behind."""
+        bots = self.current["bots"]["CT"]
+        plan = self.current["plan"]["CT"]
+        if plan is None or not plan.get("rotate", True) or self.current["focus"] == site:
+            return
+        self.current["focus"] = site
+        first = max(bots - 1, 1) if site == 1 else min(1, bots - 1)
+        self.rcon(f"yb_ai_hold_ct {first}")
+        self.say(f"CT rotate to {self.labels[site]}")
 
     def on_round_start(self, event):
-        if not event["sites"]:
-            return
         with self.lock:
+            if event["map"] != self.map:
+                self.reset_match(event["map"])
             self.round += 1
             self.labels = label_sites(event)
-            self.current = {"T": "", "CT": "", "attacked": "", "planted": False}
-            self.set_order(0)
-            self.rcon("yb_ai_pace_t 0")
-            self.rcon("yb_ai_hold_ct -1")
+            players = event["players"]
+            bots = {t: sum(p["team"] == t and not p["human"] for p in players) for t in ("T", "CT")}
+            self.current = {"plan": {"T": None, "CT": None}, "text": {"T": "no order", "CT": "no order"},
+                            "bots": bots, "attacked": "", "target": "", "planted": False, "contacts": {},
+                            "focus": 0, "near": None, "fake_over": False, "rifles": {}, "started": time.monotonic()}
             for team in ("T", "CT"):
-                led = self.args.ai in (team, "both") and any(b["team"] == team for b in event["bots"])
-                if team == "CT" and len(self.labels) != 2:
-                    led = False
-                if led and self.args.max_requests and self.requests >= self.args.max_requests:
-                    self.say("request budget used up, bots decide")
-                    led = False
+                led = self.sources[team] != "none" and len(self.labels) == 2 and bots[team]
                 if not led:
                     self.rcon(f"yb_ai_buy_{team.lower()} {BUY['own']}")
+                elif self.pending.get(team):
+                    self.apply(team)
+                elif not self.history:
+                    self.make_plan(team, self.round, players)
+
+    def on_snapshot(self, event):
+        """Round is over: note the survivors and plan the next round."""
+        with self.lock:
+            if self.current or not self.history or event["map"] != self.map:
+                return
+            players = event["players"]
+            last = self.history[-1]
+            last["alive"] = {t: sum(p["team"] == t and p["alive"] for p in players) for t in ("T", "CT")}
+            self.record(last)
+            if self.closing:
+                self.rcon("quit")
+                return
+            for team in ("T", "CT"):
+                if self.sources[team] == "none" or len(self.labels) != 2:
                     continue
-                self.requests += team not in self.args.force
-                threading.Thread(target=self.decide, args=(team, event, self.round), daemon=True).start()
+                if self.sources[team] == "llm":
+                    if self.args.max_requests and self.requests >= self.args.max_requests:
+                        self.say("request budget used up, bots decide")
+                        continue
+                    self.requests += 1
+                threading.Thread(target=self.make_plan, args=(team, self.round + 1, players), daemon=True).start()
+
+    def record(self, r):
+        if self.args.record:
+            row = {"map": self.map, "round": self.round, "sources": self.sources, "plan": r["plan"],
+                   "winner": r["winner"], "how": r["how"], "planted": r["planted"], "attacked": r["attacked"], "near": r["near"],
+                   "target": r["target"], "alive": r["alive"], "bots": r["bots"], "rifles": r["rifles"],
+                   "seconds": r["seconds"], "speed": self.args.speed, "tag": self.args.tag}
+            with open(self.args.record, "a") as out:
+                out.write(json.dumps(row) + "\n")
+
+    def on_event(self, event):
+        kind = event["event"]
+        if kind == "round_start":
+            if event["sites"]:
+                self.on_round_start(event)
+        elif kind == "snapshot":
+            self.on_snapshot(event)
+        elif self.current and kind == "loadout":
+            self.current["rifles"][event["team"]] = event["primaries"]
+            self.say(f"{event['team']} loadout: {event['primaries']} of {event['alive']} with primary weapon, money left {event['money']}")
+        elif self.current and kind == "defence":
+            self.current["near"] = event["near"]
+            near = ", ".join(f"{n} near {self.labels[i]}" for i, n in enumerate(event["near"], 1) if i in self.labels)
+            self.say(f"CT defence at 20s: {near}, {event['alive']} alive")
+        elif self.current and kind == "contact":
+            with self.lock:
+                contacts = self.current["contacts"]
+                contacts[event["site"]] = contacts.get(event["site"], 0) + 1
+                if contacts[event["site"]] == ROTATE_CONTACTS:
+                    if not self.current["planted"]:
+                        self.current["attacked"] = self.labels[event["site"]]
+                    self.rotate(event["site"])
+                    plan = self.current["plan"]["T"]
+                    if plan and plan["tactic"] == "fake" and event["site"] != plan["site"]:
+                        self.end_fake(self.round, self.map)
+        elif self.current and kind in ("site_entered", "bomb_planted"):
+            if kind == "bomb_planted":
+                self.current["planted"] = True
+                self.current["attacked"] = self.labels[event["site"]]
+            after = f" at {event['time']}s" if "time" in event else ""
+            self.say(f"{kind} {self.labels[event['site']]}{' with bomb' if event.get('c4') else ''}{after}")
 
     def on_line(self, line):
-        if "AI_EVENT {" in line:
-            event = json.loads(line.split("AI_EVENT ", 1)[1])
-            kind = event["event"]
-            if kind == "round_start":
-                self.on_round_start(event)
-            elif kind == "loadout":
-                self.say(f"{event['team']} loadout: {event['primaries']} of {event['alive']} with primary weapon, money left {event['money']}")
-            elif kind == "defence":
-                near = ", ".join(f"{n} near {self.labels[i]}" for i, n in enumerate(event["near"], 1) if i in self.labels)
-                self.say(f"CT defence at 20s: {near}, {event['alive']} alive")
-            elif self.current:
-                if kind == "bomb_planted" or not self.current["attacked"]:
-                    self.current["attacked"] = self.labels[event["site"]]
-                self.current["planted"] |= kind == "bomb_planted"
-                hit = "no order" if not self.order else "ok" if event["site"] == self.order else "OTHER SITE"
-                after = f" at {event['time']}s" if "time" in event else ""
-                carrier = " with bomb" if event.get("c4") else ""
-                self.say(f"{kind} {self.labels[event['site']]}{carrier}{after}: {hit}")
+        line = ANSI.sub("", line).lstrip()
+        event = EVENT.match(line)
+        if event:
+            self.on_event(json.loads(event[1]))
             return
-        won = re.search(r'triggered "(%s)"' % "|".join(RESULTS), line)
+        won = RESULT.match(line)
         if won and self.current:
             with self.lock:
                 winner, how = RESULTS[won[1]]
+                loser = "CT" if winner == "T" else "T"
                 self.score[winner] += 1
-                self.history.append({**self.current, "winner": winner, "how": how})
+                self.losses[winner] = 0
+                self.losses[loser] += 1
+                self.history.append({**self.current, "winner": winner, "how": how, "alive": {"T": 0, "CT": 0},
+                                     "seconds": round(self.played())})
                 self.current = None
+                self.pending = {}
+                self.rcon("yb_ai_query 1")
             self.say(f"RESULT {winner} won, {how} (T {self.score['T']} : {self.score['CT']} CT)")
+
+    def close(self):
+        """Stop after the current round, cutting it off would drop long rounds more often."""
+        self.closing = True
 
     def command_line(self):
         a = self.args
@@ -226,27 +366,36 @@ class Commander:
                   "-ip", "127.0.0.1", "-noip6", "-port", str(a.port),
                   "+sv_lan", "1", "+maxplayers", "12", "+rcon_password", self.password,
                   "+log", "on", "+mp_logecho", "1", "+yb_join_after_player", "0",
-                  "+yb_quota_mode", "normal", "+yb_ai_events", "1", "+mp_show_damage", "1"]
+                  "+yb_quota_mode", "normal", "+yb_ai_events", "1", "+mp_show_damage", "1",
+                  "+yb_difficulty", str(a.difficulty), "+mp_freezetime", str(a.freezetime)]
         if a.play:
-            mode = ["-windowed", "-width", "1600", "-height", "900", "-console",
-                    "+yb_quota", "9", "+yb_difficulty", str(a.difficulty), "+mp_freezetime", str(self.freezetime)]
+            mode = ["-windowed", "-width", "1600", "-height", "900", "-console", "+yb_quota", "9"]
         else:
-            mode = ["-dedicated", "-nowriteconfig", "+yb_quota", "10",
-                    "+mp_freezetime", str(self.freezetime), "+mp_roundtime", "1.5"]
+            mode = ["-dedicated", "-nowriteconfig", "+yb_quota", "10", "+mp_roundtime", "2",
+                    "-sys_ticrate", str(100 * a.speed), "+sys_timescale", str(a.speed)]
         return common + mode + ["+map", a.map]
 
     def run(self):
         game = subprocess.Popen(self.command_line(), cwd=ROOT / ("play" if self.args.play else "run"),
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 text=True, errors="replace", bufsize=1)
-        if self.args.seconds:
-            for delay, action in ((self.args.seconds, lambda: self.rcon("quit")), (self.args.seconds + 15, game.kill)):
-                timer = threading.Timer(delay, action)
-                timer.daemon = True
-                timer.start()
-        for line in game.stdout:
-            self.on_line(line)
-        print(f"game exit code {game.wait()}, requests {self.requests}", flush=True)
+        try:
+            if self.args.seconds:
+                # mp_timelimit would change the map in the middle of a measurement
+                threading.Timer(10, self.rcon, ["mp_timelimit 0"]).start()
+                for delay, action in ((self.args.seconds, self.close), (self.args.seconds + 240 / self.args.speed, game.kill)):
+                    timer = threading.Timer(delay, action)
+                    timer.daemon = True
+                    timer.start()
+            for line in game.stdout:
+                try:
+                    self.on_line(line)
+                except Exception as error:  # one bad line must not end the match
+                    print(f"ignored line, {type(error).__name__}: {error}: {line.strip()[:160]}", flush=True)
+            print(f"game exit code {game.wait()}, requests {self.requests}", flush=True)
+        finally:
+            if game.poll() is None:
+                game.terminate()
 
 
 def main():
@@ -254,17 +403,24 @@ def main():
     ap.add_argument("--map", default="de_dust2")
     ap.add_argument("--port", type=int, default=27100)
     ap.add_argument("--play", action="store_true", help="open the game window and join the match")
-    ap.add_argument("--difficulty", type=int, default=1, help="bot skill 0-4, with --play")
+    ap.add_argument("--difficulty", type=int, default=2, help="bot skill 0-4")
     ap.add_argument("--seconds", type=float, default=0, help="stop after this time, 0 runs until quit")
-    ap.add_argument("--freezetime", type=int, default=6, help="seconds before a round goes live")
+    ap.add_argument("--speed", type=int, default=1, help="game seconds per real second, the tick rate grows with it")
+    ap.add_argument("--freezetime", type=int, default=5, help="seconds before a round goes live")
+    sources = ["llm", "policy", "random", "none"]
+    ap.add_argument("--t", choices=sources, default="llm", help="captain of the terrorists")
+    ap.add_argument("--ct", choices=sources, default="llm", help="captain of the counter-terrorists")
+    ap.add_argument("--policy", help="json file with weighted plans per team, for the captain 'policy'")
     ap.add_argument("--model", default="claude-haiku-5-5")
     ap.add_argument("--timeout", type=float, default=20, help="seconds to wait for an answer")
     ap.add_argument("--max-requests", type=int, default=0, help="LLM requests per run, 0 is unlimited")
-    ap.add_argument("--ai", choices=["both", "T", "CT", "none"], default="both", help="teams led by an LLM")
-    ap.add_argument("--force", type=json.loads, metavar="JSON", default={},
-                    help='fixed plans instead of the LLM, e.g. \'{"T":{"site":"B","tactic":"slow","buy":"buy"},'
-                         '"CT":{"defenders":{"A":1,"B":4},"buy":"save"}}\'')
-    Commander(ap.parse_args()).run()
+    ap.add_argument("--record", help="append one json line per round to this file")
+    ap.add_argument("--tag", default="", help="label written to the record")
+    ap.add_argument("--quiet", action="store_true")
+    args = ap.parse_args()
+    if args.speed != 1 and (args.play or "llm" in (args.t, args.ct)):
+        ap.error("--speed is only for matches without a window and without an LLM")
+    Commander(args).run()
 
 
 if __name__ == "__main__":
