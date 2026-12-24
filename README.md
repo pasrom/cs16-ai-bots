@@ -64,7 +64,9 @@ Sources live in `third_party/`, build output in `build/`, the playable tree in
   `yb_ai_retake_range` (1300) units before the bomb and go in together, 3 (default)
   one of them is also chosen to defuse while the others cover. Between unguided
   bots on de_dust2 it raised their share of won rounds from 27.6 % to 35.2 %
-  (74 matches each).
+  (74 matches each). On de_inferno and de_train (40 matches each) the gain was
+  only visible after a plant: +5.4 points averaged over both maps, 95 % interval
+  +0.8 to +10.4.
 - `yb_ai_plan_t`, `yb_ai_plan_ct`: text shown to the humans of that team.
 
 All orders are reset at every round start, the switches for sounds and the retake are not.
