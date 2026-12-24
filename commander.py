@@ -147,6 +147,7 @@ class Commander:
         self.policy = json.loads(Path(args.policy).read_text()) if args.policy else {}
         self.requests = 0
         self.closing = False
+        self.configured = False
         self.client = None
         self.reset_match("")
 
@@ -363,6 +364,10 @@ class Commander:
     def on_event(self, event):
         kind = event["event"]
         if kind == "round_start":
+            if not self.configured:
+                self.configured = True
+                for name, value in self.args.set:  # text values given at the start are lost when the plugin loads
+                    self.rcon(f'{name} "{value}"')
             if event["sites"]:
                 self.on_round_start(event)
         elif kind == "snapshot":
