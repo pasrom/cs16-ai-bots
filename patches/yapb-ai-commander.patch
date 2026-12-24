@@ -12,10 +12,10 @@ index 5544e5f..0ea2b5f 100644
    "src/cvars.cpp"
 diff --git a/inc/commander.h b/inc/commander.h
 new file mode 100644
-index 0000000..1bff05c
+index 0000000..74db8ae
 --- /dev/null
 +++ b/inc/commander.h
-@@ -0,0 +1,97 @@
+@@ -0,0 +1,123 @@
 +//
 +// External tactical commander: publishes round events as json lines on the
 +// server console and applies team orders received through console variables.
@@ -38,6 +38,10 @@ index 0000000..1bff05c
 +  static constexpr float kHearingInterval = 0.2f;
 +  static constexpr float kContactMemory = 5.0f; // an enemy still in sight is reported again after this time
 +  static constexpr float kDefenceRadius = 1000.0f;
++  static constexpr float kRetakeInterval = 0.2f;
++  static constexpr float kRetakeSlack = 300.0f; // walking distance between the first and the last bot of a joint retake
++  static constexpr float kRetakeDetour = 1600.0f; // goals farther from the bomb than this are given up
++  static constexpr float kRetakeFightTime = 10.0f; // seconds planned for the fight before the defuse
 +  static constexpr float kSlowPaceDelay = 8.0f; // slow pace still leaves the spawn running
 +
 +  ystl::Vector sites_[kMaxSites] {};
@@ -55,6 +59,11 @@ index 0000000..1bff05c
 +  float hearing_time_ {}; // next check for enemies that are only heard
 +  float contact_reset_time_ {}; // older sightings are forgotten then
 +  int frames_ {}; // server frames this round, tells whether the machine keeps up
++  float retake_time_ {}; // next look at the retake
++  int bomb_node_ {}; // node next to the planted bomb
++  bool retake_released_ {}; // the counter-terrorists go in
++  uint32_t waiting_mask_ {}; // counter-terrorists that wait for the others
++  int defuser_ {}; // entity index of the bot chosen to defuse, 0 for nobody
 +  uint32_t entered_mask_ {}; // terrorists already reported at a site this round
 +  uint32_t contact_mask_[kMaxSites] {}; // terrorists seen by counter-terrorists near a site this round
 +
@@ -65,6 +74,10 @@ index 0000000..1bff05c
 +  void ReportContact (edict_t *enemy, const ystl::Vector &origin, bool heard);
 +  void ReportHeard ();
 +  void UpdateRotation ();
++  void StartRetake ();
++  void UpdateRetake ();
++  void ReleaseRetake (ystl::StringRef reason);
++  void UpdateDefuser ();
 +  int GetPost (const Bot *bot) const;
 +  void MergeSites ();
 +  void ResetOrders () const;
@@ -106,6 +119,19 @@ index 0000000..1bff05c
 +  bool IsFastBuying () const;
 +  bool IsBuyWindow () const;
 +
++  // counter-terrorists were told where the bomb is
++  bool IsBombSiteKnown () const;
++
++  // the node is no useful goal for a counter-terrorist who knows where the bomb is
++  bool IsAwayFromBomb (int node) const;
++
++  // bot stops on its way to the bomb until its teammates caught up
++  bool IsWaiting (const Bot *bot) const;
++
++  // one bot defuses, the others cover it
++  bool HasDefuser () const;
++  bool IsDefuser (const Bot *bot) const;
++
 +  bool IsRushing (Team team) const;
 +  bool IsSneaking (const Bot *bot) const;
 +};
@@ -114,10 +140,10 @@ index 0000000..1bff05c
 +
 +} // namespace bot
 diff --git a/inc/cvars.h b/inc/cvars.h
-index 61764eb..c24e28d 100644
+index 61764eb..ff5ebb0 100644
 --- a/inc/cvars.h
 +++ b/inc/cvars.h
-@@ -245,6 +245,143 @@ inline ConVar cv_debug {
+@@ -245,6 +245,165 @@ inline ConVar cv_debug {
    }
  };
  
@@ -173,6 +199,28 @@ index 61764eb..c24e28d 100644
 +    .bounded = true,
 +    .min = 0.0f,
 +    .max = 1.0f,
++  }
++};
++
++inline ConVar cv_ai_retake {
++  {
++    .name = "ai_retake",
++    .value = "3",
++    .info = "How counter-terrorist bots retake a bomb site: 0 every bot searches alone, 1 all know the site, 2 they also wait for each other on the way, 3 one of them is also chosen to defuse while the others cover. Needs ai_events.",
++    .bounded = true,
++    .min = 0.0f,
++    .max = 3.0f,
++  }
++};
++
++inline ConVar cv_ai_retake_range {
++  {
++    .name = "ai_retake_range",
++    .value = "1300",
++    .info = "Walking distance to the bomb at which counter-terrorist bots wait for each other before a retake.",
++    .bounded = true,
++    .min = 500.0f,
++    .max = 3000.0f,
 +  }
 +};
 +
@@ -274,7 +322,7 @@ index fd0efeb..f40b67a 100644
    int chosen_goal_index_ {}; // used for experience, same as above
  
 diff --git a/inc/yapb.h b/inc/yapb.h
-index 9104bd5..4aa0cec 100644
+index 9104bd5..a098a7a 100644
 --- a/inc/yapb.h
 +++ b/inc/yapb.h
 @@ -69,6 +69,7 @@ class TickManager;
@@ -293,8 +341,16 @@ index 9104bd5..4aa0cec 100644
    void TaskNormal ();
  
    // spraypaint graffiti task handler
+@@ -746,6 +748,7 @@ private:
+ 
+   // defuse bomb task handler
+   void TaskDefuseBomb ();
++  bool WaitForRetake ();
+ 
+   // follow user task handler
+   void TaskFollowUser ();
 diff --git a/src/behavior.cpp b/src/behavior.cpp
-index d148f6f..81d804f 100644
+index d148f6f..44d101d 100644
 --- a/src/behavior.cpp
 +++ b/src/behavior.cpp
 @@ -482,6 +482,13 @@ void Bot::CheckMsgQueue () {
@@ -349,7 +405,41 @@ index d148f6f..81d804f 100644
    // regroup on the objective carrier, else the leader, else the nearest mate
    Bot *leader = nullptr;
    Bot *escort = nullptr;
-@@ -1546,6 +1565,8 @@ void Bot::LogicDuringFreezetime () {
+@@ -1335,7 +1354,23 @@ bool Bot::TryTeleportToSealedBomb () {
+ void Bot::SlowFrame () {
+   TryTeleportToSealedBomb ();
+ 
+-  if (game_state.IsBombPlanted () && team_ == Team::CT && is_alive_) {
++  if (team_ == Team::CT && is_alive_ && game.IsNullEntity (enemy_.current)) {
++    const auto tid = GetTaskId ();
++
++    // old goals must not lead away from the bomb
++    if ((tid == TaskId::Normal || tid == TaskId::MoveTo || tid == TaskId::Hunt) && commander.IsAwayFromBomb (Task ()->data)) {
++      if (tid != TaskId::Normal) {
++        ClearTask (tid);
++      }
++
++      if (auto *normal = tasks_.Find (TaskId::Normal); normal) {
++        normal->data = kInvalidNodeIndex;
++      }
++      ClearSearchNodes ();
++    }
++  }
++
++  if (game_state.IsBombPlanted () && team_ == Team::CT && is_alive_ && !commander.IsWaiting (this)) {
+     const auto &bomb_position = game_state.GetBombOrigin ();
+     const bool force_bomb = num_friends_left_ == 0 || num_enemies_left_ == 0;
+ 
+@@ -1363,7 +1398,7 @@ void Bot::SlowFrame () {
+           }
+         }
+         else if (!near_bomb_timer_.started ()) {
+-          near_bomb_timer_.start (rg (2.0f, 4.0f));
++          near_bomb_timer_.start (commander.IsDefuser (this) ? 0.0f : rg (2.0f, 4.0f));
+         }
+         else if (near_bomb_timer_.elapsed ()) {
+           StartTask (TaskId::DefuseBomb, TaskPri::kDefuseBomb, kInvalidNodeIndex, 0.0f, true);
+@@ -1546,6 +1581,8 @@ void Bot::LogicDuringFreezetime () {
  }
  
  void Bot::ExecuteTasks () {
@@ -358,6 +448,38 @@ index d148f6f..81d804f 100644
    // this is core function that handle task execution
  
    auto func = Task ()->func;
+@@ -2321,7 +2358,7 @@ void Bot::UpdateBombKnowledge () {
+   }
+ 
+   // ct learns by hearing the tick, or when a teammate already spread the word
+-  if (bomb_known_ || bots.IsBombKnown (Team::CT) || !IsBombAudible ().empty ()) {
++  if (bomb_known_ || commander.IsBombSiteKnown () || bots.IsBombKnown (Team::CT) || !IsBombAudible ().empty ()) {
+     bomb_known_ = true;
+     bots.SetBombKnown (Team::CT);
+   }
+@@ -2586,6 +2623,12 @@ bool Bot::IsBombDefusing (const ystl::Vector &bomb_origin) const {
+   if (!game_state.IsBombPlanted ()) {
+     return false;
+   }
++  const bool is_defuser = team_ == Team::CT && commander.IsDefuser (this);
++
++  // the job is taken, two bots on the way to the bomb must not leave it to each other
++  if (team_ == Team::CT && commander.HasDefuser () && !is_defuser) {
++    return true;
++  }
+ 
+   for (const auto &client : clients) {
+     if (!client.IsUsedAndAlive () || client.ent == Ent ()) {
+@@ -2596,6 +2639,9 @@ bool Bot::IsBombDefusing (const ystl::Vector &bomb_origin) const {
+     const auto bomb_distance_sq = client.origin.distance_sq (bomb_origin);
+ 
+     if (bot && bot->is_alive_ && bot->team_ == team_) {
++      if (is_defuser) {
++        continue;
++      }
+       const auto task_id = bot->GetTaskId ();
+ 
+       // already defusing at bomb
 diff --git a/src/buying.cpp b/src/buying.cpp
 index 016f01a..fa9628f 100644
 --- a/src/buying.cpp
@@ -411,10 +533,10 @@ index 016f01a..fa9628f 100644
  
 diff --git a/src/commander.cpp b/src/commander.cpp
 new file mode 100644
-index 0000000..96f7fb2
+index 0000000..fde3fc0
 --- /dev/null
 +++ b/src/commander.cpp
-@@ -0,0 +1,487 @@
+@@ -0,0 +1,639 @@
 +//
 +// External tactical commander, see commander.h
 +//
@@ -651,6 +773,150 @@ index 0000000..96f7fb2
 +         game_state.GetRoundStartTime () + kSlowPaceDelay < game.Time ();
 +}
 +
++bool Commander::IsBombSiteKnown () const {
++  return cv_ai_events && cv_ai_retake.As<int> () >= 1 && bomb_was_planted_ && game_state.IsBombPlanted ();
++}
++
++bool Commander::IsAwayFromBomb (int node) const {
++  return IsBombSiteKnown () && graph.Exists (node) && graph.Exists (bomb_node_) && planner.Dist (node, bomb_node_) > kRetakeDetour;
++}
++
++bool Commander::IsWaiting (const Bot *bot) const {
++  return (waiting_mask_ & (1u << static_cast<uint32_t> (bot->Index () & 31))) != 0 && game_state.IsBombPlanted ();
++}
++
++bool Commander::HasDefuser () const {
++  return defuser_ != 0 && game_state.IsBombPlanted ();
++}
++
++bool Commander::IsDefuser (const Bot *bot) const {
++  return HasDefuser () && bot->Index () == defuser_;
++}
++
++void Commander::UpdateDefuser () {
++  // the bot that would be done first, with a margin against switching back and forth
++  constexpr float kSwitchMargin = 1.5f;
++  float best_time = kInfiniteDistance;
++  int best = 0;
++
++  for (const auto &bot : bots) {
++    if (!bot.is_alive_ || bot.team_ != Team::CT) {
++      continue;
++    }
++
++    if (bot.has_progress_bar_) {
++      defuser_ = bot.Index ();
++      return;
++    }
++    float time = planner.Dist (graph.GetNearest (bot.pev->origin), bomb_node_) / 250.0f + (bot.has_defuser_ ? 5.0f : 10.0f);
++
++    if (bot.Index () == defuser_) {
++      time -= kSwitchMargin;
++    }
++
++    if (time < best_time) {
++      best_time = time;
++      best = bot.Index ();
++    }
++  }
++  defuser_ = best;
++}
++
++void Commander::StartRetake () {
++  const int mode = cv_ai_retake.As<int> ();
++
++  bomb_node_ = graph.GetNearest (game_state.GetBombOrigin ());
++  retake_released_ = mode < 2 || !graph.Exists (bomb_node_);
++  retake_time_ = 0.0f;
++  waiting_mask_ = 0;
++  defuser_ = 0;
++}
++
++void Commander::ReleaseRetake (ystl::StringRef reason) {
++  ystl::String detail {}; // per bot: walking distance to the bomb, current task, distance of its goal to the bomb, speed
++  int alive = 0;
++
++  for (auto &bot : bots) {
++    if (!bot.is_alive_ || bot.team_ != Team::CT) {
++      continue;
++    }
++    const int goal = bot.Task ()->data;
++    detail.appendf ("%s[%d,%d,%d,%d]", alive++ > 0 ? "," : "", static_cast<int> (planner.Dist (graph.GetNearest (bot.pev->origin), bomb_node_)),
++      static_cast<int> (bot.GetTaskId ()), graph.Exists (goal) ? static_cast<int> (planner.Dist (goal, bomb_node_)) : -1,
++      static_cast<int> (bot.pev->velocity.length2d ()));
++  }
++  retake_released_ = true;
++  waiting_mask_ = 0;
++  Emit (ystl::strings.format ("{\"event\":\"retake\",\"reason\":\"%s\",\"alive\":%d,\"left\":%d,\"bots\":[%s]}", reason.chars (), alive,
++    static_cast<int> (game_state.GetBombTimeLeft ()), detail.chars ()));
++}
++
++void Commander::UpdateRetake () {
++  if (retake_time_ > game.Time ()) {
++    return;
++  }
++  retake_time_ = game.Time () + kRetakeInterval;
++
++  if (retake_released_) {
++    if (cv_ai_retake.As<int> () >= 3 && graph.Exists (bomb_node_)) {
++      UpdateDefuser ();
++    }
++    return;
++  }
++
++  const float range = cv_ai_retake_range.As<float> ();
++  float distances[kGameMaxPlayers + 1] {};
++  float farthest = 0.0f;
++  int alive = 0;
++  int enemies = 0;
++  bool has_kit = false;
++
++  for (const auto &client : clients) {
++    enemies += client.IsUsedAndAlive () && client.team2 == Team::Terrorist ? 1 : 0;
++  }
++
++  for (const auto &bot : bots) {
++    if (!bot.is_alive_ || bot.team_ != Team::CT) {
++      continue;
++    }
++    distances[bot.Index ()] = planner.Dist (graph.GetNearest (bot.pev->origin), bomb_node_);
++    has_kit |= bot.has_defuser_;
++    ++alive;
++  }
++
++  if (alive < 2 || enemies == 0) {
++    ReleaseRetake (alive < 2 ? "alone" : "clear");
++    return;
++  }
++
++  // the way in, the fight and the defuse have to fit into the rest of the timer
++  const float spare = game_state.GetBombTimeLeft () - (range / 200.0f + kRetakeFightTime + (has_kit ? 5.0f : 10.0f));
++
++  if (spare < 0.0f) {
++    ReleaseRetake ("time");
++    return;
++  }
++
++  // nobody waits for a teammate who cannot make it in time
++  for (const auto &distance : distances) {
++    if (distance <= range + kRetakeSlack + spare * 220.0f) {
++      farthest = ystl::max (farthest, distance);
++    }
++  }
++
++  if (farthest <= range + kRetakeSlack) {
++    ReleaseRetake ("together");
++    return;
++  }
++  waiting_mask_ = 0;
++
++  for (const auto &bot : bots) {
++    if (bot.is_alive_ && bot.team_ == Team::CT && distances[bot.Index ()] <= range) {
++      waiting_mask_ |= 1u << static_cast<uint32_t> (bot.Index () & 31);
++    }
++  }
++}
++
 +void Commander::EmitLoadout () const {
 +  for (const auto team : { Team::Terrorist, Team::CT }) {
 +    int alive = 0;
@@ -853,6 +1119,9 @@ index 0000000..96f7fb2
 +    hearing_time_ = 0.0f;
 +    ystl::fill (contact_mask_, 0u);
 +    bomb_was_planted_ = false;
++    retake_released_ = false;
++    waiting_mask_ = 0;
++    defuser_ = 0;
 +
 +    FindSites ();
 +
@@ -893,6 +1162,11 @@ index 0000000..96f7fb2
 +  if (planted && !bomb_was_planted_ && !game_state.GetBombOrigin ().empty ()) {
 +    bomb_was_planted_ = true;
 +    Emit (ystl::strings.format ("{\"event\":\"bomb_planted\",\"site\":%d}", NearestSite (game_state.GetBombOrigin ()) + 1));
++    StartRetake ();
++  }
++
++  if (planted && bomb_was_planted_) {
++    UpdateRetake ();
 +  }
 +
 +  if (!planted && !game_state.IsRoundOver ()) {
@@ -942,7 +1216,7 @@ index d6ae33e..c493c1a 100644
  }
  
 diff --git a/src/navigate.cpp b/src/navigate.cpp
-index c2b24aa..3036b25 100644
+index c2b24aa..0924382 100644
 --- a/src/navigate.cpp
 +++ b/src/navigate.cpp
 @@ -50,11 +50,35 @@ int Bot::FindBestGoal () {
@@ -990,6 +1264,18 @@ index c2b24aa..3036b25 100644
        Task ()->data = other->Task ()->data;
        prev_goal_index_ = other->prev_goal_index_;
        chosen_goal_index_ = other->chosen_goal_index_;
+@@ -3049,6 +3073,11 @@ int Bot::FindBombNode () {
+   const auto &bomb_origin = game_state.GetBombOrigin ();
+   const ystl::Vector audible_origin = IsBombAudible ();
+ 
++  if (commander.IsBombSiteKnown ()) {
++    bomb_search_overridden_ = true;
++    return graph.GetNearest (bomb_origin);
++  }
++
+   // bot is very close to bomb - search for nearby node
+   if (pev->origin.distance_sq (bomb_origin) < ystl::sqrf (96.0f)) {
+     const int node = graph.GetNearest (bomb_origin, 420.0f);
 diff --git a/src/sounds.cpp b/src/sounds.cpp
 index aa9e0f8..547a73b 100644
 --- a/src/sounds.cpp
@@ -1010,10 +1296,10 @@ index aa9e0f8..547a73b 100644
      noise.type = Noise::Footstep;
    }
 diff --git a/src/tasks.cpp b/src/tasks.cpp
-index 2222fca..ff92145 100644
+index 2222fca..e6fa4d9 100644
 --- a/src/tasks.cpp
 +++ b/src/tasks.cpp
-@@ -341,6 +341,31 @@ void Bot::CompleteTask () {
+@@ -341,9 +341,53 @@ void Bot::CompleteTask () {
    ClearSearchNodes ();
  }
  
@@ -1042,10 +1328,32 @@ index 2222fca..ff92145 100644
 +  }
 +}
 +
++bool Bot::WaitForRetake () {
++  // joint retake: stand still on the way to the bomb until the others caught up, fights go on as usual
++  if (!commander.IsWaiting (this) || !game.IsNullEntity (enemy_.current)) {
++    return false;
++  }
++  move_to_goal_ = false;
++  check_terrain_ = false;
++
++  nav_timer_.start ();
++  move_speed_ = 0.0f;
++  strafe_speed_ = 0.0f;
++
++  return true;
++}
++
  void Bot::TaskNormal () {
    aim_flags_ |= AimFlags::Nav;
  
-@@ -437,7 +462,7 @@ void Bot::TaskNormal () {
++  if (WaitForRetake ()) {
++    return;
++  }
++
+   const int debug_goal = cv_debug_goal.As<int> ();
+ 
+   // user forced a node as a goal?
+@@ -437,7 +481,7 @@ void Bot::TaskNormal () {
      }
  
      // reached node is a camp node
@@ -1054,7 +1362,7 @@ index 2222fca..ff92145 100644
        const bool allowed_camp_weapon =
          HasPrimaryWeapon () || HasShield () || (HasSecondaryWeapon () && !HasPrimaryWeapon () && num_friends_left_ > game.MaxClients () / 6);
  
-@@ -582,7 +607,9 @@ void Bot::TaskNormal () {
+@@ -582,7 +626,9 @@ void Bot::TaskNormal () {
      // remember index
      Task ()->data = dest_index;
  
@@ -1065,7 +1373,7 @@ index 2222fca..ff92145 100644
  
      // override with fast path
      if (game.MapIs (MapFlags::Demolition) && game_state.IsBombPlanted ()) {
-@@ -602,7 +629,11 @@ void Bot::TaskNormal () {
+@@ -602,7 +648,11 @@ void Bot::TaskNormal () {
    }
    const float shift_speed = GetShiftSpeed ();
  
@@ -1078,3 +1386,35 @@ index 2222fca..ff92145 100644
        rg.chance (ystl::max (25, Skill ())) && (heard_sound_timer_.less_than (6.0f) || has_flag (states_, Sense::HearingEnemy)) &&
        NumEnemiesNear (pev->origin, 1024.0f) >= 1 && !IsKnifeMode () && !game_state.IsBombPlanted ()) {
  
+@@ -671,6 +721,10 @@ void Bot::TaskSpraypaint () {
+ void Bot::TaskHunt () {
+   aim_flags_ |= AimFlags::Nav;
+ 
++  if (WaitForRetake ()) {
++    return;
++  }
++
+   // if we've got new enemy
+   if (!game.IsNullEntity (enemy_.current) || game.IsNullEntity (enemy_.last)) {
+ 
+@@ -1103,6 +1157,10 @@ void Bot::TaskHide () {
+ void Bot::TaskMoveTo () {
+   aim_flags_ |= AimFlags::Nav;
+ 
++  if (WaitForRetake ()) {
++    return;
++  }
++
+   if (IsShieldDrawn ()) {
+     buttons_.PressAttack2 ();
+   }
+@@ -1207,7 +1265,8 @@ void Bot::TaskPlantBomb () {
+ }
+ 
+ void Bot::TaskDefuseBomb () {
+-  const float full_defuse_time = has_defuser_ ? 7.0f : 12.0f;
++  const float reserve = commander.IsDefuser (this) ? 0.3f : 2.0f;
++  const float full_defuse_time = (has_defuser_ ? 5.0f : 10.0f) + reserve;
+   const float time_to_blow_up = game_state.GetBombTimeLeft ();
+ 
+   float defuse_remaining_time = full_defuse_time;

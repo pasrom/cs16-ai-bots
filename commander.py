@@ -314,7 +314,7 @@ class Commander:
             bots = {t: sum(p["team"] == t and not p["human"] for p in players) for t in ("T", "CT")}
             self.current = {"plan": {"T": None, "CT": None}, "text": {"T": "no order", "CT": "no order"},
                             "bots": bots, "attacked": "", "target": "", "reached": "", "planted": False, "contacts": {},
-                            "focus": 0, "near": None, "fps": 0, "detail": [], "fake_over": False, "rifles": {}, "players": players, "bought": {}, "rotations": [], "kills": [], "started": time.monotonic()}
+                            "focus": 0, "near": None, "fps": 0, "detail": [], "fake_over": False, "rifles": {}, "players": players, "bought": {}, "rotations": [], "kills": [], "retake": None, "started": time.monotonic()}
             for team in ("T", "CT"):
                 led = self.sources[team] != "none" and len(self.labels) == 2 and bots[team]
                 if not led:
@@ -354,7 +354,7 @@ class Commander:
             row = {"map": self.map, "round": self.round, "sources": self.sources, "plan": r["plan"],
                    "winner": r["winner"], "how": r["how"], "planted": r["planted"], "attacked": r["attacked"], "near": r["near"], "fps": r["fps"], "detail": r["detail"],
                    "target": r["target"], "reached": r["reached"], "alive": r["alive"], "bots": r["bots"], "rifles": r["rifles"],
-                   "rules": self.rules, "bought": r["bought"], "rotations": r["rotations"], "kills": r["kills"], "set": self.args.set,
+                   "rules": self.rules, "bought": r["bought"], "rotations": r["rotations"], "kills": r["kills"], "retake": r["retake"], "set": self.args.set,
                    "money": {t: [p["money"] for p in r["players"] if p["team"] == t] for t in ("T", "CT")},
                    "seconds": r["seconds"], "speed": self.args.speed, "tag": self.args.tag}
             with open(self.args.record, "a") as out:
@@ -369,6 +369,9 @@ class Commander:
             self.on_snapshot(event)
         elif self.current and kind == "kill":
             self.current["kills"].append(event)
+        elif self.current and kind == "retake":
+            self.current["retake"] = [event["reason"], event["alive"], event["left"], event["bots"]]
+            self.say(f"CT retake starts ({event['reason']}): {event['alive']} alive, {event['left']}s left on the bomb")
         elif self.current and kind == "loadout":
             self.current["rifles"][event["team"]] = event["primaries"]
             self.say(f"{event['team']} loadout: {event['primaries']} of {event['alive']} with primary weapon, money left {event['money']}")
