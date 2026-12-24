@@ -10,6 +10,7 @@ exploration keeps every pair measured.
     learn.py train --hours 4 --servers 16
     learn.py eval  --hours 1 --servers 16
     learn.py eval --llm --hours 0.5 --servers 12
+    learn.py compare --arms old="--buy-ct own" team="--buy-ct 2900" --hours 1
     learn.py report
 """
 import argparse
@@ -18,6 +19,7 @@ import json
 import os
 import random
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -131,12 +133,12 @@ def free_servers(limit):
 
 
 def play(jobs, seconds, record, base_port, speed):
-    """Run one match per job at the same time. A job is (map, captain T, captain CT, policy, tag)."""
+    """Run one match per job at the same time. A job is (map, captain T, captain CT, policy, tag, more options)."""
     running = []
-    for i, (map_name, t, ct, policy, tag) in enumerate(jobs):
+    for i, (map_name, t, ct, policy, tag, *options) in enumerate(jobs):
         cmd = ["nice", "-n", "19", sys.executable, str(ROOT / "commander.py"), "--quiet", "--port", str(base_port + i),
                "--map", map_name, "--t", t, "--ct", ct, "--seconds", str(seconds), "--record", str(OUT / record),
-               "--tag", tag, "--speed", str(speed)] + (["--policy", str(policy)] if policy else [])
+               "--tag", tag, "--speed", str(speed)] + (["--policy", str(policy)] if policy else []) + options
         log = open(OUT / "servers.log", "a")
         running.append(subprocess.Popen(cmd, stdout=log, stderr=log, stdin=subprocess.DEVNULL))
         time.sleep(0.3)  # spread the start-up load
@@ -206,6 +208,43 @@ def evaluate(args):
     report(args)
 
 
+def compare(args):
+    """Play variants of the options of commander.py against each other, the first one is the reference."""
+    arms = dict(arm.split("=", 1) for arm in args.arms)
+    names = list(arms)
+    end = time.time() + args.hours * 3600
+    batch = 0
+    while time.time() + args.seconds < end + 60:
+        servers = free_servers(args.servers)
+        order = names[batch % len(names):] + names[:batch % len(names)]
+        jobs = [(args.map, args.t, args.ct, args.policy, f"{int(end)}|{names.index(name)}|{name}|b{batch}-{i}", *shlex.split(arms[name]))
+                for i, name in zip(range(servers), itertools.cycle(order))]
+        codes = play(jobs, args.seconds, "compare.jsonl", args.port, args.speed)
+        batch += 1
+        print(time.strftime("%H:%M"), f"batch {batch}, failed servers {sum(c != 0 for c in codes)}", flush=True)
+    report_compare()
+
+
+def report_compare():
+    runs = defaultdict(lambda: defaultdict(lambda: defaultdict(lambda: [0, 0])))
+    for r in rows("compare.jsonl"):
+        if usable(r):
+            start, number, name, _ = r["tag"].split("|")
+            cell = runs[start, r["map"], r["sources"]["T"], r["sources"]["CT"]][int(number), name][r["tag"]]
+            cell[0] += r["winner"] == "T"
+            cell[1] += 1
+    rate = lambda ms: sum(w for w, _ in ms) / max(sum(n for _, n in ms), 1)
+    for (start, map_name, t, ct), groups in sorted(runs.items()):
+        print(f"comparison {start} on {map_name}, T {t} against CT {ct}")
+        reference = None
+        for (_, name), tags in sorted(groups.items()):
+            matches = list(tags.values())
+            reference = reference or matches
+            steps = sorted(rate(random.choices(matches, k=len(matches))) - rate(random.choices(reference, k=len(reference))) for _ in range(4000))
+            print(f"  {name:12} terrorists win {rate(matches):.1%}, {rate(matches) - rate(reference):+.1%} "
+                  f"(95 % interval {steps[100]:+.1%} to {steps[3899]:+.1%}), {sum(n for _, n in matches)} rounds in {len(matches)} matches")
+
+
 def report(_args):
     data = rows("train.jsonl")
     if data:
@@ -225,11 +264,12 @@ def report(_args):
             rate, low, high = interval([tuple(c) for c in tags.values()])
             print(f"  T {t:7} against CT {ct:7}: terrorists win {rate:.1%} (95 % interval {low:.1%} to {high:.1%}), "
                   f"{sum(n for _, n in tags.values())} rounds in {len(tags)} matches")
+    report_compare()
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("mode", choices=["train", "eval", "report"])
+    ap.add_argument("mode", choices=["train", "eval", "compare", "report"])
     ap.add_argument("--hours", type=float, default=1)
     ap.add_argument("--servers", type=int, default=16)
     ap.add_argument("--seconds", type=int, default=300, help="length of one match")
@@ -237,9 +277,15 @@ def main():
     ap.add_argument("--port", type=int, default=28000)
     ap.add_argument("--speed", type=int, default=4, help="game seconds per real second")
     ap.add_argument("--llm", action="store_true", help="eval: LLM captains against unguided bots, in real time")
+    ap.add_argument("--arms", nargs="+", metavar="NAME=OPTIONS", help="compare: variants, options as for commander.py")
+    ap.add_argument("--t", default="none", help="compare: captain of the terrorists")
+    ap.add_argument("--ct", default="none", help="compare: captain of the counter-terrorists")
+    ap.add_argument("--policy", type=lambda p: Path(p).resolve(), help="compare: policy file")
     args = ap.parse_args()
+    if args.mode == "compare" and not all("=" in arm for arm in args.arms or [""]):
+        ap.error("compare needs --arms NAME=OPTIONS ...")
     OUT.mkdir(parents=True, exist_ok=True)
-    {"train": train, "eval": evaluate, "report": report}[args.mode](args)
+    {"train": train, "eval": evaluate, "compare": compare, "report": report}[args.mode](args)
 
 
 if __name__ == "__main__":

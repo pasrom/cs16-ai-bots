@@ -12,10 +12,10 @@ index 5544e5f..0ea2b5f 100644
    "src/cvars.cpp"
 diff --git a/inc/commander.h b/inc/commander.h
 new file mode 100644
-index 0000000..e0451da
+index 0000000..66ad5e5
 --- /dev/null
 +++ b/inc/commander.h
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,94 @@
 +//
 +// External tactical commander: publishes round events as json lines on the
 +// server console and applies team orders received through console variables.
@@ -35,6 +35,7 @@ index 0000000..e0451da
 +  static constexpr float kBuyHoldTime = 2.5f; // longest wait for a purchase order
 +  static constexpr float kLoadoutDelay = 0.0f; // purchases have to be done when the round goes live
 +  static constexpr float kDefenceDelay = 20.0f; // defenders are in place by then
++  static constexpr float kHearingInterval = 0.2f;
 +  static constexpr float kContactMemory = 5.0f; // an enemy still in sight is reported again after this time
 +  static constexpr float kDefenceRadius = 1000.0f;
 +  static constexpr float kSlowPaceDelay = 8.0f; // slow pace still leaves the spawn running
@@ -51,6 +52,7 @@ index 0000000..e0451da
 +  float round_seen_time_ {}; // when this round was first seen
 +  int rotate_site_ {}; // site the counter-terrorists were called to
 +  int anchor_ {}; // entity index of the bot that stays behind, 0 for nobody
++  float hearing_time_ {}; // next check for enemies that are only heard
 +  float contact_reset_time_ {}; // older sightings are forgotten then
 +  int frames_ {}; // server frames this round, tells whether the machine keeps up
 +  uint32_t entered_mask_ {}; // terrorists already reported at a site this round
@@ -60,6 +62,8 @@ index 0000000..e0451da
 +  void FindSites ();
 +  void EmitSnapshot (ystl::StringRef event) const;
 +  void EmitContacts ();
++  void ReportContact (edict_t *enemy, const ystl::Vector &origin, bool heard);
++  void ReportHeard ();
 +  void UpdateRotation ();
 +  int GetPost (const Bot *bot) const;
 +  void MergeSites ();
@@ -107,10 +111,10 @@ index 0000000..e0451da
 +
 +} // namespace bot
 diff --git a/inc/cvars.h b/inc/cvars.h
-index 61764eb..345c18b 100644
+index 61764eb..c24e28d 100644
 --- a/inc/cvars.h
 +++ b/inc/cvars.h
-@@ -245,6 +245,121 @@ inline ConVar cv_debug {
+@@ -245,6 +245,143 @@ inline ConVar cv_debug {
    }
  };
  
@@ -144,6 +148,28 @@ index 61764eb..345c18b 100644
 +    .bounded = true,
 +    .min = 0.0f,
 +    .max = 2.0f,
++  }
++};
++
++inline ConVar cv_ai_hearing {
++  {
++    .name = "ai_hearing",
++    .value = "1",
++    .info = "Reports attackers that counter-terrorist bots only hear near a bomb site, not just those they see.",
++    .bounded = true,
++    .min = 0.0f,
++    .max = 1.0f,
++  }
++};
++
++inline ConVar cv_silent_walk {
++  {
++    .name = "silent_walk",
++    .value = "1",
++    .info = "Players at walking speed make no footsteps for bots, like in the real game.",
++    .bounded = true,
++    .min = 0.0f,
++    .max = 1.0f,
 +  }
 +};
 +
@@ -330,10 +356,48 @@ index d148f6f..81d804f 100644
  
    auto func = Task ()->func;
 diff --git a/src/buying.cpp b/src/buying.cpp
-index 016f01a..dccf38a 100644
+index 016f01a..fa9628f 100644
 --- a/src/buying.cpp
 +++ b/src/buying.cpp
-@@ -548,7 +548,7 @@ void Bot::BuyWeapons () {
+@@ -350,6 +350,8 @@ void Bot::IssueBuyCommand (const WeaponInfo *weapon) {
+   }
+ }
+ 
++static constexpr int kKevlarPrice = 650;
++
+ void Bot::BuyPrimaryWeapon (const ystl::SmallArray<int32_t> &pref, const ystl::SmallArray<WeaponInfo> &tab) {
+   // buys primary weapon if needed and affordable
+ 
+@@ -367,8 +369,19 @@ void Bot::BuyPrimaryWeapon (const ystl::SmallArray<int32_t> &pref, const ystl::S
+     if (bots.GetLastWinner () == team_) {
+       money_save = 0;
+     }
++
++    // an ordered purchase leaves enough for armor, a weapon without armor only comes second
++    const bool wants_armor = commander.IsBuyOrdered (team_) && pev->armorvalue < 50.0f;
++
++    if (wants_armor) {
++      money_save = kKevlarPrice;
++    }
+     auto selected_weapon = SelectBuyPrimary (pref, tab, money_save);
+ 
++    if (selected_weapon == nullptr && wants_armor && money_amount_ >= kKevlarPrice * 2) {
++      selected_weapon = SelectBuyPrimary (pref, tab, 0);
++    }
++
+     if (selected_weapon != nullptr) {
+       IssueBuyCommand (selected_weapon);
+     }
+@@ -388,7 +401,7 @@ void Bot::BuyArmor () {
+   const bool has_primary = has_flag (buy_context_, BuyContext::HasPrimaryWeapon);
+   const bool has_good_economics = has_flag (buy_context_, BuyContext::HasGoodEconomics);
+ 
+-  if (pev->armorvalue < rg (50.0f, 80.0f) && has_good_economics && (is_pistol_round || (has_good_economics && has_primary))) {
++  if (pev->armorvalue < rg (50.0f, 80.0f) && has_good_economics && (is_pistol_round || has_primary || commander.IsBuyOrdered (team_))) {
+ 
+     // if bot is rich, buy kevlar + helmet, else buy a single kevlar
+     if (money_amount_ > 1500 && !IsWeaponRestricted (Weapon::ArmorHelm)) {
+@@ -548,7 +561,7 @@ void Bot::BuyWeapons () {
    }
  
    // economics flag
@@ -344,10 +408,10 @@ index 016f01a..dccf38a 100644
  
 diff --git a/src/commander.cpp b/src/commander.cpp
 new file mode 100644
-index 0000000..840b205
+index 0000000..71fecbd
 --- /dev/null
 +++ b/src/commander.cpp
-@@ -0,0 +1,424 @@
+@@ -0,0 +1,456 @@
 +//
 +// External tactical commander, see commander.h
 +//
@@ -659,7 +723,7 @@ index 0000000..840b205
 +    ystl::fill (contact_mask_, 0u);
 +  }
 +
-+  // only what a living counter-terrorist sees right now becomes known to the team
++  // only what a living counter-terrorist sees or hears right now becomes known to the team
 +  for (const auto &bot : bots) {
 +    if (!bot.is_alive_ || bot.team_ != Team::CT || game.IsNullEntity (bot.enemy_.current)) {
 +      continue;
@@ -670,20 +734,51 @@ index 0000000..840b205
 +    if (!util.IsVisible (origin, bot.Ent ())) {
 +      continue;
 +    }
-+    const int site = NearestSite (origin);
-+
-+    if (site < 0 || sites_[site].distance_sq (origin) > ystl::sqrf (kDefenceRadius)) {
-+      continue;
-+    }
-+    const auto bit = 1u << static_cast<uint32_t> (game.IndexOfEntity (bot.enemy_.current) & 31);
-+
-+    if ((contact_mask_[site] & bit) != 0) {
-+      continue;
-+    }
-+    contact_mask_[site] |= bit;
-+    Emit (ystl::strings.format ("{\"event\":\"contact\",\"site\":%d,\"enemy\":%d,\"time\":%d}", site + 1, game.IndexOfEntity (bot.enemy_.current),
-+      static_cast<int> (game.Time () - game_state.GetRoundStartTime ())));
++    ReportContact (bot.enemy_.current, origin, false);
 +  }
++
++  if (cv_ai_hearing && hearing_time_ <= game.Time ()) {
++    hearing_time_ = game.Time () + kHearingInterval;
++    ReportHeard ();
++  }
++}
++
++void Commander::ReportHeard () {
++  // steps and shots, at the place of the noise and with the range the bots hear them themselves
++  for (auto &bot : bots) {
++    if (!bot.is_alive_ || bot.team_ != Team::CT) {
++      continue;
++    }
++    auto set = game.GetVisibilitySet (&bot, false);
++
++    for (const auto &client : clients) {
++      if (!client.IsUsedAndAlive () || client.team2 != Team::Terrorist || client.noise.last < game.Time () ||
++          !has_flag (client.noise.type, Noise::Footstep | Noise::WeaponFire)) {
++        continue;
++      }
++
++      if (client.noise.pos.distance_sq (bot.pev->origin) < ystl::sqrf (client.noise.CurrentRange ()) && game.CheckVisibility (client.ent, set)) {
++        ReportContact (client.ent, client.noise.pos, true);
++      }
++    }
++  }
++}
++
++void Commander::ReportContact (edict_t *enemy, const ystl::Vector &origin, bool heard) {
++  const int site = NearestSite (origin);
++
++  if (site < 0 || sites_[site].distance_sq (origin) > ystl::sqrf (kDefenceRadius)) {
++    return;
++  }
++  const int index = game.IndexOfEntity (enemy);
++  const auto bit = 1u << static_cast<uint32_t> (index & 31);
++
++  if ((contact_mask_[site] & bit) != 0) {
++    return;
++  }
++  contact_mask_[site] |= bit;
++  Emit (ystl::strings.format ("{\"event\":\"contact\",\"site\":%d,\"enemy\":%d,\"heard\":%s,\"time\":%d}", site + 1, index,
++    heard ? "true" : "false", static_cast<int> (game.Time () - game_state.GetRoundStartTime ())));
 +}
 +
 +void Commander::EmitSiteEntries () {
@@ -721,6 +816,7 @@ index 0000000..840b205
 +    rotate_site_ = 0;
 +    anchor_ = 0;
 +    round_seen_time_ = game.Time ();
++    hearing_time_ = 0.0f;
 +    ystl::fill (contact_mask_, 0u);
 +    bomb_was_planted_ = false;
 +
@@ -848,6 +944,25 @@ index c2b24aa..3036b25 100644
        Task ()->data = other->Task ()->data;
        prev_goal_index_ = other->prev_goal_index_;
        chosen_goal_index_ = other->chosen_goal_index_;
+diff --git a/src/sounds.cpp b/src/sounds.cpp
+index aa9e0f8..547a73b 100644
+--- a/src/sounds.cpp
++++ b/src/sounds.cpp
+@@ -209,7 +209,13 @@ void Sounds::SimulateNoise (int player_index) {
+ 
+   // moves fast enough - footsteps are simulated from velocity, scaled by speed
+   else if (mp_footsteps) {
+-    noise.dist = 1280.0f * (client.ent->v.velocity.length2d () / 260.0f);
++    constexpr float kSilentSpeed = 150.0f; // same limit as PM_UpdateStepSound
++    const float speed = client.ent->v.velocity.length2d ();
++
++    if (cv_silent_walk && speed <= kSilentSpeed) {
++      return;
++    }
++    noise.dist = 1280.0f * (speed / 260.0f);
+     noise.last = now + 0.3f;
+     noise.type = Noise::Footstep;
+   }
 diff --git a/src/tasks.cpp b/src/tasks.cpp
 index 2222fca..ff92145 100644
 --- a/src/tasks.cpp

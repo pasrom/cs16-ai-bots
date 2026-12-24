@@ -54,7 +54,7 @@ Answer with exactly one line of JSON and nothing else:
 {"site": "<one of the offered sites>", "tactic": "rush|slow|fake|default", "buy": "buy|save", "reason": "<at most 12 words>"}""",
 "CT": """You are the captain of the counter-terrorist team in Counter-Strike 1.6.
 You plan the next round: how your bots are spread over the bomb sites at the start.
-Once two attackers are seen near a site, all but one bot move there on their own.
+Once two attackers are seen or heard near a site, all but one bot move there on their own.
 defenders: number of bots per site, together exactly your number of bots.
 buy: "buy" or "save". Saving means no purchases at all, only pistols. It pays off when most
 of the team cannot afford a rifle (about 3000 plus armour) and would be able to a round later.
@@ -65,8 +65,9 @@ Answer with exactly one line of JSON and nothing else:
 PACE = {"default": 0, "fake": 0, "rush": 1, "slow": 2}
 BUY = {"buy": 1, "save": 2, "own": 3}
 DECOYS = 2
+READY_SHARE = 0.8  # part of the team that has to be equipped before it buys together
 FAKE_SECONDS = 40  # the decoys join the attack at the latest this long after the round went live
-ROTATE_CONTACTS = 2  # attackers seen near a site before the defence moves there
+ROTATE_CONTACTS = 2  # attackers seen or heard near a site before the defence moves there
 CONTACT_WINDOW = 12  # game seconds in which they have to be seen
 DECOY_SECONDS = 5  # game seconds a decoy makes noise at the other site before the fake ends
 
@@ -93,6 +94,26 @@ def ask_claude(system, prompt, model, timeout):
     if reply.get("is_error"):
         raise ValueError(str(reply.get("result"))[:200])
     return json.loads(re.search(r"\{.*\}", reply["result"], re.S)[0])
+
+
+def buy_order(rule, team, players):
+    """Purchase order for a whole team, from the money the bots have at the start of the round.
+
+    own: each bot decides, buy: always spend, a number: spend only if most bots
+    own a primary weapon or have at least that much money, otherwise all save.
+    """
+    if not rule.isdigit():
+        return rule
+    bots = [p for p in players if p["team"] == team and not p["human"]]
+    ready = sum(p["primary"] or p["money"] >= int(rule) for p in bots)
+    # nobody can save up in the first round, its money only pays for armor
+    return "buy" if ready >= READY_SHARE * len(bots) or all(p["money"] <= 800 for p in bots) else "save"
+
+
+def buy_rule(text):
+    if text not in ("own", "buy") and not text.isdigit():
+        raise argparse.ArgumentTypeError("own, buy or an amount of money")
+    return text
 
 
 def random_plan(team):
@@ -122,6 +143,7 @@ class Commander:
         self.password = secrets.token_hex(12)
         self.lock = threading.RLock()
         self.sources = {"T": args.t, "CT": args.ct}
+        self.rules = {"T": args.buy_t, "CT": args.buy_ct}
         self.policy = json.loads(Path(args.policy).read_text()) if args.policy else {}
         self.requests = 0
         self.closing = False
@@ -216,7 +238,7 @@ class Commander:
             with self.lock:
                 self.thinking.discard(team)
                 if self.match is match and self.current and self.current["plan"][team] is None:
-                    self.rcon(f"yb_ai_buy_{team.lower()} {BUY['own']}")
+                    self.buy_by_rule(team)
             return
         with self.lock:
             self.thinking.discard(team)
@@ -227,6 +249,11 @@ class Commander:
             self.say(f"{team} PLAN for round {round_number}: {self.describe(team, plan, bots)}{reason}")
             if self.round == round_number and self.current:
                 self.apply(team, late=True)
+
+    def buy_by_rule(self, team):
+        order = buy_order(self.rules[team], team, self.current["players"])
+        self.current["bought"][team] = order
+        self.rcon(f"yb_ai_buy_{team.lower()} {BUY[order]}")
 
     def apply(self, team, late=False):
         """Send the pending plan of a team to the game. Call with the lock held."""
@@ -241,7 +268,11 @@ class Commander:
         self.current["plan"][team] = plan
         self.current["text"][team] = self.describe(team, plan, bots)
         side = team.lower()
-        self.rcon(f"yb_ai_buy_{side} {BUY[plan['buy']]}")
+        if plan["buy"] == "own":
+            self.buy_by_rule(team)
+        else:
+            self.current["bought"][team] = plan["buy"]
+            self.rcon(f"yb_ai_buy_{side} {BUY[plan['buy']]}")
         if team == "T":
             self.current["target"] = self.labels[plan["site"]]
             if plan["tactic"] == "fake":
@@ -269,6 +300,7 @@ class Commander:
         if plan is None or not plan.get("rotate", True) or self.current["focus"] == site:
             return
         self.current["focus"] = site
+        self.current["rotations"].append([round(self.played()) - self.args.freezetime, self.labels[site]])
         self.rcon(f"yb_ai_rotate_ct {site}")
         self.say(f"CT rotate to {self.labels[site]}")
 
@@ -282,17 +314,17 @@ class Commander:
             bots = {t: sum(p["team"] == t and not p["human"] for p in players) for t in ("T", "CT")}
             self.current = {"plan": {"T": None, "CT": None}, "text": {"T": "no order", "CT": "no order"},
                             "bots": bots, "attacked": "", "target": "", "reached": "", "planted": False, "contacts": {},
-                            "focus": 0, "near": None, "fps": 0, "detail": [], "fake_over": False, "rifles": {}, "started": time.monotonic()}
+                            "focus": 0, "near": None, "fps": 0, "detail": [], "fake_over": False, "rifles": {}, "players": players, "bought": {}, "rotations": [], "started": time.monotonic()}
             for team in ("T", "CT"):
                 led = self.sources[team] != "none" and len(self.labels) == 2 and bots[team]
                 if not led:
-                    self.rcon(f"yb_ai_buy_{team.lower()} {BUY['own']}")
+                    self.buy_by_rule(team)
                 elif self.pending.get(team):
                     self.apply(team)
                 elif self.sources[team] != "llm" or not self.history:
                     self.make_plan(team, self.round, players)
                 elif team not in self.thinking:
-                    self.rcon(f"yb_ai_buy_{team.lower()} {BUY['own']}")  # no answer is coming
+                    self.buy_by_rule(team)  # no answer is coming
 
     def on_snapshot(self, event):
         """Round is over: note the survivors and plan the next round."""
@@ -322,6 +354,8 @@ class Commander:
             row = {"map": self.map, "round": self.round, "sources": self.sources, "plan": r["plan"],
                    "winner": r["winner"], "how": r["how"], "planted": r["planted"], "attacked": r["attacked"], "near": r["near"], "fps": r["fps"], "detail": r["detail"],
                    "target": r["target"], "reached": r["reached"], "alive": r["alive"], "bots": r["bots"], "rifles": r["rifles"],
+                   "rules": self.rules, "bought": r["bought"], "rotations": r["rotations"], "set": self.args.set,
+                   "money": {t: [p["money"] for p in r["players"] if p["team"] == t] for t in ("T", "CT")},
                    "seconds": r["seconds"], "speed": self.args.speed, "tag": self.args.tag}
             with open(self.args.record, "a") as out:
                 out.write(json.dumps(row) + "\n")
@@ -406,6 +440,7 @@ class Commander:
                   "+yb_quota_mode", "normal", "+yb_ai_events", "1", "+mp_show_damage", "1",
                   "+yb_difficulty", str(a.difficulty), "+mp_freezetime", str(a.freezetime)]
         # bots do not count as players, without them the server would run at 20 frames per second
+        common += [x for name, value in a.set for x in (f"+{name}", value)]
         common += ["-dedicated", "-nowriteconfig", "+sv_hibernate_when_empty", "0"]
         if a.play:
             mode = ["+yb_quota", "9"]
@@ -467,12 +502,16 @@ def main():
     sources = ["llm", "policy", "random", "none"]
     ap.add_argument("--t", choices=sources, default="llm", help="captain of the terrorists")
     ap.add_argument("--ct", choices=sources, default="llm", help="captain of the counter-terrorists")
+    for side in ("t", "ct"):
+        ap.add_argument(f"--buy-{side}", type=buy_rule, default="own", metavar="RULE",
+                        help="purchases without an order of the captain: own, buy, or the money most bots need before the team buys")
     ap.add_argument("--policy", help="json file with weighted plans per team, for the captain 'policy'")
     ap.add_argument("--model", default="claude-haiku-5-5")
     ap.add_argument("--timeout", type=float, default=20, help="seconds to wait for an answer")
     ap.add_argument("--max-requests", type=int, default=0, help="LLM requests per run, 0 is unlimited")
     ap.add_argument("--record", help="append one json line per round to this file")
     ap.add_argument("--tag", default="", help="label written to the record")
+    ap.add_argument("--set", nargs=2, action="append", default=[], metavar=("CVAR", "VALUE"), help="console variable for the server, for comparisons")
     ap.add_argument("--quiet", action="store_true")
     args = ap.parse_args()
     if args.speed != 1 and (args.play or "llm" in (args.t, args.ct)):

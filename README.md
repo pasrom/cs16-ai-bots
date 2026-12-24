@@ -56,9 +56,12 @@ Sources live in `third_party/`, build output in `build/`, the playable tree in
 - `yb_ai_rotate_ct N`: all living counter-terrorists but one move to site N.
 - `yb_ai_buy_t`, `yb_ai_buy_ct`: 0 wait for an order (at most 2.5 seconds), 1 buy,
   2 save, 3 own judgement.
+  An ordered purchase includes armor.
+- `yb_ai_hearing 1` (default) also reports attackers that counter-terrorists only
+  hear, `yb_silent_walk 1` (default) makes walking players silent for the bots.
 - `yb_ai_plan_t`, `yb_ai_plan_ct`: text shown to the humans of that team.
 
-All orders are reset at every round start.
+All orders are reset at every round start, the two switches for sounds are not.
 
 `commander.py` starts a match and gives each team a captain: `llm` (the `claude`
 CLI, default model `claude-haiku-5-5`), `policy` (a learned strategy), `random` or
@@ -80,7 +83,12 @@ strategy is written to `policy.json`.
     python3 learn.py train --hours 4
     python3 learn.py eval --hours 1                # learned against unguided bots
     python3 learn.py eval --llm --hours 0.5 --servers 12
+    python3 learn.py compare --arms old="--buy-ct own" team="--buy-ct 2900" --hours 1
     python3 learn.py report
+
+`compare` plays variants of `commander.py` options against each other. `--buy-t` and
+`--buy-ct` set a purchase rule: `own` (default), `buy`, or the money most bots of the
+team need before all of them buy.
 
 `--play` starts a server and a game window that joins it, because the server console
 shows the orders of both teams. It uses a copy of `run/` in `play/`, so rebuilding
