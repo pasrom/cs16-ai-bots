@@ -12,10 +12,10 @@ index 5544e5f..0ea2b5f 100644
    "src/cvars.cpp"
 diff --git a/inc/commander.h b/inc/commander.h
 new file mode 100644
-index 0000000..66ad5e5
+index 0000000..1bff05c
 --- /dev/null
 +++ b/inc/commander.h
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,97 @@
 +//
 +// External tactical commander: publishes round events as json lines on the
 +// server console and applies team orders received through console variables.
@@ -81,6 +81,9 @@ index 0000000..66ad5e5
 +
 +public:
 +  void Frame ();
++
++  // circumstances of a kill, for the analysis of fights
++  void EmitKill (edict_t *killer, edict_t *victim) const;
 +
 +  // bomb site this bot was ordered to, 1-based, zero when there is no order
 +  int GetOrder (const Bot *bot) const;
@@ -408,10 +411,10 @@ index 016f01a..fa9628f 100644
  
 diff --git a/src/commander.cpp b/src/commander.cpp
 new file mode 100644
-index 0000000..71fecbd
+index 0000000..96f7fb2
 --- /dev/null
 +++ b/src/commander.cpp
-@@ -0,0 +1,456 @@
+@@ -0,0 +1,487 @@
 +//
 +// External tactical commander, see commander.h
 +//
@@ -799,6 +802,37 @@ index 0000000..71fecbd
 +  }
 +}
 +
++void Commander::EmitKill (edict_t *killer, edict_t *victim) const {
++  if (!cv_ai_events || site_count_ == 0) {
++    return;
++  }
++  constexpr float kSupportRadius = 700.0f;
++  ystl::String json {};
++  json.assignf ("{\"event\":\"kill\",\"time\":%d,\"planted\":%s,\"distance\":%d", static_cast<int> (game.Time () - game_state.GetRoundStartTime ()),
++    game_state.IsBombPlanted () ? "true" : "false", static_cast<int> (killer->v.origin.distance (victim->v.origin)));
++
++  for (auto ent : { killer, victim }) {
++    const auto bot = bots[ent];
++    const auto team = game.GetRealPlayerTeam (ent);
++    int alive = 0;
++    int near = 0;
++
++    for (const auto &client : clients) {
++      if (client.ent != ent && client.IsUsedAndAlive () && client.team2 == team) {
++        ++alive;
++        near += client.ent->v.origin.distance_sq (ent->v.origin) < ystl::sqrf (kSupportRadius) ? 1 : 0;
++      }
++    }
++    json.appendf (",\"%s\":{\"team\":\"%s\",\"pos\":[%d,%d],\"speed\":%d,\"health\":%d,\"armor\":%d,\"mates\":%d,\"near\":%d,\"weapon\":%d,\"task\":%d,\"target\":%s}",
++      ent == killer ? "killer" : "victim", team == Team::Terrorist ? "T" : "CT", static_cast<int> (ent->v.origin.x), static_cast<int> (ent->v.origin.y),
++      static_cast<int> (ent->v.velocity.length2d ()), static_cast<int> (ent->v.health), static_cast<int> (ent->v.armorvalue), alive, near,
++      bot ? static_cast<int> (bot->current_weapon_) : -1, bot ? static_cast<int> (bot->GetTaskId ()) : -1,
++      bot && !game.IsNullEntity (bot->enemy_.current) ? "true" : "false");
++  }
++  json.append ("}");
++  Emit (json);
++}
++
 +void Commander::Frame () {
 +  if (!game.MapIs (MapFlags::Demolition)) {
 +    return;
@@ -895,6 +929,18 @@ index 8a5ac02..d97dbb1 100644
      next_buy_timer_.start (rg (0.2f, 0.6f));
    }
    else {
+diff --git a/src/message.cpp b/src/message.cpp
+index d6ae33e..c493c1a 100644
+--- a/src/message.cpp
++++ b/src/message.cpp
+@@ -348,6 +348,7 @@ void MessageDispatch::NetMsgDeathMsg () {
+   if (game.IsNullEntity (killer_entity) || game.IsNullEntity (victim_entity) || victim_entity == killer_entity) {
+     return;
+   }
++  commander.EmitKill (killer_entity, victim_entity);
+   bots.HandleDeath (killer_entity, victim_entity);
+ }
+ 
 diff --git a/src/navigate.cpp b/src/navigate.cpp
 index c2b24aa..3036b25 100644
 --- a/src/navigate.cpp

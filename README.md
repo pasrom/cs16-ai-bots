@@ -45,7 +45,7 @@ Sources live in `third_party/`, build output in `build/`, the playable tree in
 `yapb-ai-commander.patch` adds console variables to YaPB:
 
 - `yb_ai_events 1` prints `AI_EVENT {json}` lines on the server console:
-  `round_start`, `snapshot`, `loadout`, `defence`, `contact`, `site_entered` and
+  `round_start`, `snapshot`, `loadout`, `defence`, `contact`, `kill`, `site_entered` and
   `bomb_planted`. `yb_ai_query 1` asks for a `snapshot`.
 - `yb_ai_site_t N` sends the terrorists to bomb site N as numbered in
   `round_start`, `0` lets the bots decide. It can change mid-round.
