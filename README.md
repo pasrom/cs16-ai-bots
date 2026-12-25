@@ -92,7 +92,20 @@ model, [Jeff](https://github.com/firelex/jeff), decide for every bot with an ene
 in sight or hearing whether it holds, pushes or retreats. YaPB still moves and
 aims. A decision takes about 27 ms on an M3 Max, 10 bots at once 0.2 s, known
 situations are answered from memory. `--stance rule` and `--stance hold` replace
-the model with a fixed rule or with holding all the time, as a control.
+the model with a fixed rule or with holding all the time.
+
+Without these options the counter-terrorists always hold, because that worked best.
+`--stance-team none` turns it off. Share of rounds won by the counter-terrorists,
+unguided bots, 95 % intervals over whole matches:
+
+| Map | Matches per variant | Off | Jeff | Always hold |
+|---|---|---|---|---|
+| de_dust2 | about 105 | 34.2 % | 42.2 % (+3.4 to +13.0) | 45.9 % (+7.1 to +16.4) |
+| de_inferno | 55 | 33.7 % | not tested | 40.9 % (+2.2 to +12.8) |
+| de_train | 55 | 34.3 % | not tested | 35.9 % (-4.6 to +7.6) |
+
+The gain of Jeff is not shown to exceed that of holding. For the terrorists Jeff
+made no measurable difference (51 matches).
 
     uv venv --python 3.13 build/jeff/venv
     uv pip install --python build/jeff/venv mlx-lm==0.31.3 huggingface_hub

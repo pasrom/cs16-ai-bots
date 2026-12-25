@@ -591,10 +591,11 @@ def main():
     for side in ("t", "ct"):
         ap.add_argument(f"--buy-{side}", type=buy_rule, default="own", metavar="RULE",
                         help="purchases without an order of the captain: own, buy, or the money most bots need before the team buys")
-    ap.add_argument("--stance-team", choices=STANCES, default="none",
-                    help="teams whose bots are told to hold, push or retreat when they meet an enemy")
-    ap.add_argument("--stance", choices=["jeff", "rule", "hold"], default="jeff",
-                    help="who decides that: the local model of jeff.py, a fixed rule, or always hold")
+    ap.add_argument("--stance-team", choices=STANCES,
+                    help="teams whose bots are told to hold, push or retreat when they meet an enemy, default ct")
+    ap.add_argument("--stance", choices=["jeff", "rule", "hold"],
+                    help="who decides that: the local model of jeff.py, a fixed rule, or always hold; "
+                         "default hold, or jeff if only --stance-team is given")
     ap.add_argument("--jeff", metavar="SOCKET", help="socket of a running jeff.py, without it one is started for this match")
     ap.add_argument("--policy", help="json file with weighted plans per team, for the captain 'policy'")
     ap.add_argument("--model", default="claude-haiku-5-5")
@@ -605,6 +606,8 @@ def main():
     ap.add_argument("--set", nargs=2, action="append", default=[], metavar=("CVAR", "VALUE"), help="console variable for the server, for comparisons")
     ap.add_argument("--quiet", action="store_true")
     args = ap.parse_args()
+    args.stance = args.stance or ("jeff" if args.stance_team else "hold")
+    args.stance_team = args.stance_team or "ct"
     if args.speed != 1 and (args.play or "llm" in (args.t, args.ct)):
         ap.error("--speed is only for matches without a window and without an LLM")
     if args.stance_team == "none" or args.stance != "jeff" or args.jeff:
