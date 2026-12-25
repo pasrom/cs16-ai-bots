@@ -621,10 +621,10 @@ index 4b6236a..f1919bc 100644
    // only take cover when bomb is not planted and enemy can see the bot or the bot is vip
 diff --git a/src/commander.cpp b/src/commander.cpp
 new file mode 100644
-index 0000000..5229361
+index 0000000..0b2a8c1
 --- /dev/null
 +++ b/src/commander.cpp
-@@ -0,0 +1,759 @@
+@@ -0,0 +1,756 @@
 +//
 +// External tactical commander, see commander.h
 +//
@@ -1267,7 +1267,7 @@ index 0000000..5229361
 +}
 +
 +void Commander::EmitKill (edict_t *killer, edict_t *victim) const {
-+  if (!cv_ai_events || site_count_ == 0) {
++  if (!cv_ai_events) {
 +    return;
 +  }
 +  constexpr float kSupportRadius = 700.0f;
@@ -1298,9 +1298,6 @@ index 0000000..5229361
 +}
 +
 +void Commander::Frame () {
-+  if (!game.MapIs (MapFlags::Demolition)) {
-+    return;
-+  }
 +  const float round_start = game_state.GetRoundStartTime ();
 +
 +  if (!ystl::fequal (round_start, seen_round_start_)) {

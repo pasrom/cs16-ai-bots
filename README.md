@@ -135,6 +135,14 @@ team need before all of them buy.
 shows the orders of both teams. It uses a copy of `run/` in `play/`, so rebuilding
 does not touch a running game: `cp -Rc run play`.
 
+## Other maps
+
+`--map NAME` picks the map. Captains only plan for maps with two bomb sites, on
+others the bots play without a plan, live decisions still work. A community map
+such as `awp_map` goes to `cstrike/maps` in `run/` and `play/`. YaPB offers node
+graphs for many maps at `https://yapb.jeefo.net/graph/NAME.graph`, they belong in
+`cstrike/addons/yapb/data/graph`.
+
 ## Damage numbers
 
 `mp_show_damage 1` shows damage next to the crosshair: received in red with a
