@@ -14,6 +14,7 @@ import re
 import secrets
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -69,6 +70,7 @@ READY_SHARE = 0.8  # part of the team that has to be equipped before it buys tog
 FAKE_SECONDS = 40  # the decoys join the attack at the latest this long after the round went live
 ROTATE_CONTACTS = 2  # attackers seen or heard near a site before the defence moves there
 CONTACT_WINDOW = 12  # game seconds in which they have to be seen
+STANCES = {"none": 0, "t": 1, "ct": 2, "both": 3}
 DECOY_SECONDS = 5  # game seconds a decoy makes noise at the other site before the fake ends
 
 
@@ -137,6 +139,68 @@ def parse_answer(team, answer, labels, bots):
     return {"first": min(max(first, 0), bots), "buy": buy}
 
 
+def rule_stance(health, weapon, enemies, mates, distance, seen, reloading):
+    """The same decision as a fixed rule, to see what the model adds."""
+    if health == 0 or reloading or enemies > mates + 1:
+        return 3
+    return 1 if weapon == 3 or not seen and mates == 0 else 2
+
+
+class Stances:
+    """Answers the reported situations of single bots without holding up the other events."""
+
+    def __init__(self, source, path, send):
+        self.source, self.path, self.send = source, path, send
+        self.lock = threading.Condition()
+        self.open = {}  # bot -> its latest question
+        self.reset()
+        threading.Thread(target=self.work, daemon=True).start()
+
+    def reset(self):
+        self.counts = [0, 0, 0, 0]
+        self.delays = []
+
+    def ask(self, bots):
+        with self.lock:
+            for bot, number, *situation in bots:
+                self.open[bot] = number, situation, time.monotonic()
+            self.lock.notify()
+
+    def work(self):
+        stream = None
+        while True:
+            with self.lock:
+                while not self.open:
+                    self.lock.wait()
+                asked, self.open = self.open, {}
+            situations = [s for _, s, _ in asked.values()]
+            if self.source == "rule":
+                stances = [rule_stance(*s) for s in situations]
+            elif self.source == "hold":
+                stances = [1] * len(situations)
+            else:
+                try:
+                    if stream is None:
+                        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                        sock.settimeout(5)
+                        sock.connect(self.path)
+                        stream = sock.makefile("rw")
+                    stream.write(json.dumps(situations) + "\n")
+                    stream.flush()
+                    stances = json.loads(stream.readline())
+                except (OSError, ValueError) as error:
+                    print(f"no stance, {type(error).__name__}: {error}", flush=True)
+                    stream = None
+                    time.sleep(1)
+                    continue
+            self.send('yb_ai_stance_set "%s"' % " ".join(f"{bot}:{asked[bot][0]}:{stance}" for bot, stance in zip(asked, stances)))
+            now = time.monotonic()
+            for (_, _, since), stance in zip(asked.values(), stances):
+                self.counts[stance] += 1
+                self.delays.append(now - since)
+            time.sleep(0.015)  # the server reads the variable once per frame
+
+
 class Commander:
     def __init__(self, args):
         self.args = args
@@ -149,6 +213,7 @@ class Commander:
         self.closing = False
         self.configured = False
         self.client = None
+        self.stances = Stances(args.stance, args.jeff, self.rcon) if STANCES[args.stance_team] else None
         self.reset_match("")
 
     def reset_match(self, map_name):
@@ -351,11 +416,18 @@ class Commander:
                 threading.Thread(target=self.make_plan, args=(team, self.round + 1, players), daemon=True).start()
 
     def record(self, r):
+        stances = None
+        if self.stances:
+            delays = sorted(self.stances.delays) or [0]
+            stances = [self.args.stance, self.args.stance_team, self.stances.counts[1:],
+                       round(delays[len(delays) // 2] * 1000), round(delays[int(len(delays) * 0.95)] * 1000)]
+            self.stances.reset()
+            self.say("stances hold %d, push %d, retreat %d" % tuple(stances[2]) + f", answered after {stances[3]} ms, 95 % within {stances[4]} ms")
         if self.args.record:
             row = {"map": self.map, "round": self.round, "sources": self.sources, "plan": r["plan"],
                    "winner": r["winner"], "how": r["how"], "planted": r["planted"], "attacked": r["attacked"], "near": r["near"], "fps": r["fps"], "detail": r["detail"],
                    "target": r["target"], "reached": r["reached"], "alive": r["alive"], "bots": r["bots"], "rifles": r["rifles"],
-                   "rules": self.rules, "bought": r["bought"], "rotations": r["rotations"], "kills": r["kills"], "retake": r["retake"], "set": self.args.set,
+                   "rules": self.rules, "bought": r["bought"], "rotations": r["rotations"], "kills": r["kills"], "retake": r["retake"], "stances": stances, "set": self.args.set,
                    "money": {t: [p["money"] for p in r["players"] if p["team"] == t] for t in ("T", "CT")},
                    "seconds": r["seconds"], "speed": self.args.speed, "tag": self.args.tag}
             with open(self.args.record, "a") as out:
@@ -372,6 +444,9 @@ class Commander:
                 self.on_round_start(event)
         elif kind == "snapshot":
             self.on_snapshot(event)
+        elif kind == "situation":
+            if self.stances:
+                self.stances.ask(event["bots"])
         elif self.current and kind == "kill":
             self.current["kills"].append(event)
         elif self.current and kind == "retake":
@@ -449,6 +524,7 @@ class Commander:
                   "+log", "on", "+mp_logecho", "1", "+yb_join_after_player", "0",
                   "+yb_quota_mode", "normal", "+yb_ai_events", "1", "+mp_show_damage", "1",
                   "+yb_difficulty", str(a.difficulty), "+mp_freezetime", str(a.freezetime)]
+        common += ["+yb_ai_stance", str(STANCES[a.stance_team])]
         # bots do not count as players, without them the server would run at 20 frames per second
         common += [x for name, value in a.set for x in (f"+{name}", value)]
         common += ["-dedicated", "-nowriteconfig", "+sv_hibernate_when_empty", "0"]
@@ -515,6 +591,11 @@ def main():
     for side in ("t", "ct"):
         ap.add_argument(f"--buy-{side}", type=buy_rule, default="own", metavar="RULE",
                         help="purchases without an order of the captain: own, buy, or the money most bots need before the team buys")
+    ap.add_argument("--stance-team", choices=STANCES, default="none",
+                    help="teams whose bots are told to hold, push or retreat when they meet an enemy")
+    ap.add_argument("--stance", choices=["jeff", "rule", "hold"], default="jeff",
+                    help="who decides that: the local model of jeff.py, a fixed rule, or always hold")
+    ap.add_argument("--jeff", metavar="SOCKET", help="socket of a running jeff.py, without it one is started for this match")
     ap.add_argument("--policy", help="json file with weighted plans per team, for the captain 'policy'")
     ap.add_argument("--model", default="claude-haiku-5-5")
     ap.add_argument("--timeout", type=float, default=20, help="seconds to wait for an answer")
@@ -526,7 +607,19 @@ def main():
     args = ap.parse_args()
     if args.speed != 1 and (args.play or "llm" in (args.t, args.ct)):
         ap.error("--speed is only for matches without a window and without an LLM")
-    Commander(args).run()
+    if args.stance_team == "none" or args.stance != "jeff" or args.jeff:
+        Commander(args).run()
+        return
+    args.jeff = str(ROOT / "build" / f"jeff-{args.port}.sock")
+    model = subprocess.Popen([str(ROOT / "build/jeff/venv/bin/python"), str(ROOT / "jeff.py"), "--socket", args.jeff],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True)
+    try:
+        if model.stdout.readline().strip() != "ready":
+            sys.exit("jeff.py did not start")
+        Commander(args).run()
+    finally:
+        model.terminate()
+        model.wait()
 
 
 if __name__ == "__main__":

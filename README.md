@@ -46,7 +46,7 @@ Sources live in `third_party/`, build output in `build/`, the playable tree in
 
 - `yb_ai_events 1` prints `AI_EVENT {json}` lines on the server console:
   `round_start`, `snapshot`, `loadout`, `defence`, `contact`, `kill`, `site_entered`,
-  `bomb_planted` and `retake`. `yb_ai_query 1` asks for a `snapshot`.
+  `bomb_planted`, `retake` and `situation`. `yb_ai_query 1` asks for a `snapshot`.
 - `yb_ai_site_t N` sends the terrorists to bomb site N as numbered in
   `round_start`, `0` lets the bots decide. It can change mid-round.
 - `yb_ai_decoy_t N` sends N terrorists without the bomb to the other site.
@@ -67,6 +67,10 @@ Sources live in `third_party/`, build output in `build/`, the playable tree in
   (74 matches each). On de_inferno and de_train (40 matches each) the gain was
   only visible after a plant: +5.4 points averaged over both maps, 95 % interval
   +0.8 to +10.4.
+- `yb_ai_stance`: bots of these teams (0 none, default, 1 terrorists, 2
+  counter-terrorists, 3 both) report a `situation` when they see or hear an enemy.
+  `yb_ai_stance_set "bot:number:stance ..."` answers it with 1 hold, 2 push or
+  3 retreat. An answer to an outdated question is ignored.
 - `yb_ai_plan_t`, `yb_ai_plan_ct`: text shown to the humans of that team.
 
 All orders are reset at every round start, the switches for sounds and the retake are not.
@@ -80,6 +84,22 @@ the enemy. Orders go through rcon on localhost. Without a plan the bots decide.
     python3 commander.py --play --port 27015       # join the match
     python3 commander.py --seconds 100             # bots only, no window
     python3 commander.py --seconds 100 --ct none   # only the terrorists are led
+
+## Live decisions of single bots
+
+The captain is too slow for a fight. `--stance-team t|ct|both` lets a small local
+model, [Jeff](https://github.com/firelex/jeff), decide for every bot with an enemy
+in sight or hearing whether it holds, pushes or retreats. YaPB still moves and
+aims. A decision takes about 27 ms on an M3 Max, 10 bots at once 0.2 s, known
+situations are answered from memory. `--stance rule` and `--stance hold` replace
+the model with a fixed rule or with holding all the time, as a control.
+
+    uv venv --python 3.13 build/jeff/venv
+    uv pip install --python build/jeff/venv mlx-lm==0.31.3 huggingface_hub
+    build/jeff/venv/bin/hf download mstrasser/Jeff-Qwen3.5-0.8B --local-dir build/jeff/model/jeff-0.8b
+    python3 commander.py --play --port 27015 --stance-team both
+
+`commander.py` starts and stops `jeff.py`, `--jeff SOCKET` uses a running one.
 
 ## Learning
 

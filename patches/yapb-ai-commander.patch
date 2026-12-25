@@ -12,10 +12,10 @@ index 5544e5f..0ea2b5f 100644
    "src/cvars.cpp"
 diff --git a/inc/commander.h b/inc/commander.h
 new file mode 100644
-index 0000000..74db8ae
+index 0000000..3194c20
 --- /dev/null
 +++ b/inc/commander.h
-@@ -0,0 +1,123 @@
+@@ -0,0 +1,153 @@
 +//
 +// External tactical commander: publishes round events as json lines on the
 +// server console and applies team orders received through console variables.
@@ -26,6 +26,14 @@ index 0000000..74db8ae
 +#pragma once
 +
 +namespace bot {
++
++// what a bot does about an enemy, decided from outside
++enum class Stance : int32_t {
++  None = 0,
++  Hold,
++  Push,
++  Retreat
++};
 +
 +class Commander final : public ystl::Singleton<Commander> {
 +private:
@@ -67,6 +75,19 @@ index 0000000..74db8ae
 +  uint32_t entered_mask_ {}; // terrorists already reported at a site this round
 +  uint32_t contact_mask_[kMaxSites] {}; // terrorists seen by counter-terrorists near a site this round
 +
++  static constexpr float kSituationInterval = 0.1f;
++  static constexpr float kSituationMemory = 5.0f; // an enemy not noticed for this long is no contact any more
++  static constexpr float kSituationPause = 0.4f; // shortest time between two questions about the same bot
++
++  struct Situation {
++    int key {}; // everything that was reported, packed; 0 without contact
++    int number {}; // counts the questions, late answers do not fit any more
++    float asked {}; // time of the last question
++    Stance stance {};
++  };
++  Situation situations_[kGameMaxPlayers + 1] {};
++  float situation_time_ {};
++
 +private:
 +  void FindSites ();
 +  void EmitSnapshot (ystl::StringRef event) const;
@@ -78,6 +99,9 @@ index 0000000..74db8ae
 +  void UpdateRetake ();
 +  void ReleaseRetake (ystl::StringRef reason);
 +  void UpdateDefuser ();
++  void UpdateSituations ();
++  void ApplyStances ();
++  bool HasContact (const Bot *bot) const;
 +  int GetPost (const Bot *bot) const;
 +  void MergeSites ();
 +  void ResetOrders () const;
@@ -132,6 +156,12 @@ index 0000000..74db8ae
 +  bool HasDefuser () const;
 +  bool IsDefuser (const Bot *bot) const;
 +
++  // answer to the last reported situation of this bot
++  Stance GetStance (const Bot *bot) const;
++
++  // bot stops where it is until the enemy shows up
++  bool IsHolding (const Bot *bot) const;
++
 +  bool IsRushing (Team team) const;
 +  bool IsSneaking (const Bot *bot) const;
 +};
@@ -140,10 +170,10 @@ index 0000000..74db8ae
 +
 +} // namespace bot
 diff --git a/inc/cvars.h b/inc/cvars.h
-index 61764eb..ff5ebb0 100644
+index 61764eb..1c34a55 100644
 --- a/inc/cvars.h
 +++ b/inc/cvars.h
-@@ -245,6 +245,165 @@ inline ConVar cv_debug {
+@@ -245,6 +245,185 @@ inline ConVar cv_debug {
    }
  };
  
@@ -221,6 +251,26 @@ index 61764eb..ff5ebb0 100644
 +    .bounded = true,
 +    .min = 500.0f,
 +    .max = 3000.0f,
++  }
++};
++
++inline ConVar cv_ai_stance {
++  {
++    .name = "ai_stance",
++    .value = "0",
++    .info = "Reports the situation of bots with enemy contact and lets ai_stance_set decide between hold, push and retreat: 0 nobody, 1 terrorists, 2 counter-terrorists, 3 both teams. Needs ai_events.",
++    .bounded = true,
++    .min = 0.0f,
++    .max = 3.0f,
++  }
++};
++
++inline ConVar cv_ai_stance_set {
++  {
++    .name = "ai_stance_set",
++    .value = "",
++    .info = "Answers to reported situations as bot:number:stance, separated by spaces. Stances: 0 own judgement, 1 hold, 2 push, 3 retreat.",
++    .bounded = false,
 +  }
 +};
 +
@@ -322,7 +372,7 @@ index fd0efeb..f40b67a 100644
    int chosen_goal_index_ {}; // used for experience, same as above
  
 diff --git a/inc/yapb.h b/inc/yapb.h
-index 9104bd5..a098a7a 100644
+index 9104bd5..778b447 100644
 --- a/inc/yapb.h
 +++ b/inc/yapb.h
 @@ -69,6 +69,7 @@ class TickManager;
@@ -333,7 +383,15 @@ index 9104bd5..a098a7a 100644
  
  namespace bot {
  
-@@ -712,6 +713,7 @@ private:
+@@ -93,6 +94,7 @@ class Bot final : public WeaponsData,
+                   public ystl::InlineListNode<Bot> {
+ public:
+   friend class InputButtons;
++  friend class Commander;
+   friend class Manager;
+   friend class TickManager;
+   friend class Practice;
+@@ -712,6 +714,7 @@ private:
    void LogicDuringFreezetime ();
  
    // normal behavior task handler
@@ -341,7 +399,7 @@ index 9104bd5..a098a7a 100644
    void TaskNormal ();
  
    // spraypaint graffiti task handler
-@@ -746,6 +748,7 @@ private:
+@@ -746,6 +749,7 @@ private:
  
    // defuse bomb task handler
    void TaskDefuseBomb ();
@@ -531,12 +589,42 @@ index 016f01a..fa9628f 100644
      ctx |= BuyContext::HasGoodEconomics;
    }
  
+diff --git a/src/combat.cpp b/src/combat.cpp
+index 4b6236a..f1919bc 100644
+--- a/src/combat.cpp
++++ b/src/combat.cpp
+@@ -1229,6 +1229,25 @@ void Bot::AttackMovement () {
+       approach = 49;
+     }
+   }
++
++  if (!UsesKnife () && !is_creature_) {
++    switch (commander.GetStance (this)) {
++    case Stance::Hold:
++      approach = 49; // stand and shoot
++      break;
++
++    case Stance::Push:
++      approach = 100;
++      break;
++
++    case Stance::Retreat:
++      approach = 10; // walk to cover
++      break;
++
++    default:
++      break;
++    }
++  }
+   const bool is_enemy_cone = IsInViewCone (enemy_.current->v.origin);
+ 
+   // only take cover when bomb is not planted and enemy can see the bot or the bot is vip
 diff --git a/src/commander.cpp b/src/commander.cpp
 new file mode 100644
-index 0000000..fde3fc0
+index 0000000..5229361
 --- /dev/null
 +++ b/src/commander.cpp
-@@ -0,0 +1,639 @@
+@@ -0,0 +1,759 @@
 +//
 +// External tactical commander, see commander.h
 +//
@@ -1068,6 +1156,116 @@ index 0000000..fde3fc0
 +  }
 +}
 +
++bool Commander::HasContact (const Bot *bot) const {
++  // counter-terrorists are led by the retake after the plant
++  if (!bot->is_alive_ || !(cv_ai_stance.As<int> () & (bot->team_ == Team::Terrorist ? 1 : 2)) || game_state.IsRoundOver () ||
++      (bot->team_ == Team::CT && game_state.IsBombPlanted ())) {
++    return false;
++  }
++
++  if (!game.IsNullEntity (bot->enemy_.current)) {
++    return true;
++  }
++  return game.IsAliveEntity (bot->enemy_.last) && !bot->enemy_.last_origin.empty () &&
++         (bot->see_enemy_timer_.less_than (kSituationMemory) || bot->heard_sound_timer_.less_than (kSituationMemory));
++}
++
++void Commander::ApplyStances () {
++  const ystl::String answers { cv_ai_stance_set.As<ystl::StringRef> () };
++
++  if (answers.empty ()) {
++    return;
++  }
++  cv_ai_stance_set.Set ("");
++
++  for (const char *at = answers.chars (); at != nullptr && *at != 0;) {
++    int bot = 0;
++    int number = 0;
++    int stance = 0;
++
++    if (sscanf (at, "%d:%d:%d", &bot, &number, &stance) == 3 && bot > 0 && bot <= kGameMaxPlayers && stance >= 0 && stance <= 3 &&
++        situations_[bot].key != 0 && situations_[bot].number == number) {
++      situations_[bot].stance = static_cast<Stance> (stance);
++    }
++    at = strchr (at, ' ');
++    at = at ? at + 1 : nullptr;
++  }
++}
++
++void Commander::UpdateSituations () {
++  constexpr float kSupportRadius = 700.0f;
++  constexpr float kCloseRange = 500.0f;
++  constexpr float kMediumRange = 1200.0f;
++
++  if (situation_time_ > game.Time ()) {
++    return;
++  }
++  situation_time_ = game.Time () + kSituationInterval;
++  ystl::String json {};
++
++  for (auto &bot : bots) {
++    auto &situation = situations_[bot.Index ()];
++
++    if (!HasContact (&bot)) {
++      situation.key = 0;
++      situation.stance = Stance::None;
++      continue;
++    }
++    const bool seen = !game.IsNullEntity (bot.enemy_.current) && util.IsVisible (game.GetEntityOrigin (bot.enemy_.current), bot.Ent ());
++    const auto place = seen ? game.GetEntityOrigin (bot.enemy_.current) : bot.enemy_.last_origin.empty () ? bot.enemy_origin_ : bot.enemy_.last_origin;
++    const auto noticed = game.IsNullEntity (bot.enemy_.current) ? bot.enemy_.last : bot.enemy_.current;
++    int enemies = 1;
++    int mates = 0;
++
++    // only enemies in front of the eyes of the bot count, on top of the one it already knows
++    for (const auto &client : clients) {
++      if (!client.IsUsedAndAlive () || client.ent == bot.Ent ()) {
++        continue;
++      }
++      const auto origin = game.GetEntityOrigin (client.ent);
++
++      if (client.team2 == bot.team_) {
++        mates += origin.distance_sq (bot.pev->origin) < ystl::sqrf (kSupportRadius) ? 1 : 0;
++      }
++      else if (client.ent != noticed && bot.IsInViewCone (origin) && util.IsVisible (origin, bot.Ent ())) {
++        ++enemies;
++      }
++    }
++    const float distance = place.distance (bot.pev->origin);
++    const int range = distance < kCloseRange ? 0 : distance < kMediumRange ? 1 : 2;
++    const int health = bot.pev->health < 25.0f ? 0 : bot.pev->health < 60.0f ? 1 : 2;
++    const int weapon = bot.UsesSniper () ? 3 : bot.UsesRifle () || bot.UsesHeavy () ? 2 : bot.UsesSubmachine () || bot.UsesShotgun () ? 1 : 0;
++    const bool reloading = bot.reload_data_.is_reloading;
++
++    enemies = ystl::min (enemies, 3);
++    mates = ystl::min (mates, 3);
++
++    const int key = 1 + health + 3 * (weapon + 4 * (enemies - 1 + 3 * (mates + 4 * (range + 3 * ((seen ? 1 : 0) + 2 * (reloading ? 1 : 0))))));
++
++    if (key == situation.key || (situation.key != 0 && situation.asked + kSituationPause > game.Time ())) {
++      continue;
++    }
++    situation.key = key;
++    situation.asked = game.Time ();
++    ++situation.number;
++
++    json.append (json.empty () ? "" : ",");
++    json.appendf ("[%d,%d,%d,%d,%d,%d,%d,%d,%d]", bot.Index (), situation.number, health, weapon, enemies, mates, range, seen ? 1 : 0, reloading ? 1 : 0);
++  }
++
++  if (!json.empty ()) {
++    Emit (ystl::strings.format ("{\"event\":\"situation\",\"bots\":[%s]}", json.chars ()));
++  }
++}
++
++Stance Commander::GetStance (const Bot *bot) const {
++  return cv_ai_events && cv_ai_stance ? situations_[bot->Index ()].stance : Stance::None;
++}
++
++bool Commander::IsHolding (const Bot *bot) const {
++  return GetStance (bot) == Stance::Hold && !game_state.IsRoundOver ();
++}
++
 +void Commander::EmitKill (edict_t *killer, edict_t *victim) const {
 +  if (!cv_ai_events || site_count_ == 0) {
 +    return;
@@ -1089,10 +1287,10 @@ index 0000000..fde3fc0
 +        near += client.ent->v.origin.distance_sq (ent->v.origin) < ystl::sqrf (kSupportRadius) ? 1 : 0;
 +      }
 +    }
-+    json.appendf (",\"%s\":{\"team\":\"%s\",\"pos\":[%d,%d],\"speed\":%d,\"health\":%d,\"armor\":%d,\"mates\":%d,\"near\":%d,\"weapon\":%d,\"task\":%d,\"target\":%s}",
++    json.appendf (",\"%s\":{\"team\":\"%s\",\"pos\":[%d,%d],\"speed\":%d,\"health\":%d,\"armor\":%d,\"mates\":%d,\"near\":%d,\"weapon\":%d,\"task\":%d,\"stance\":%d,\"target\":%s}",
 +      ent == killer ? "killer" : "victim", team == Team::Terrorist ? "T" : "CT", static_cast<int> (ent->v.origin.x), static_cast<int> (ent->v.origin.y),
 +      static_cast<int> (ent->v.velocity.length2d ()), static_cast<int> (ent->v.health), static_cast<int> (ent->v.armorvalue), alive, near,
-+      bot ? static_cast<int> (bot->current_weapon_) : -1, bot ? static_cast<int> (bot->GetTaskId ()) : -1,
++      bot ? static_cast<int> (bot->current_weapon_) : -1, bot ? static_cast<int> (bot->GetTaskId ()) : -1, bot ? static_cast<int> (GetStance (bot)) : 0,
 +      bot && !game.IsNullEntity (bot->enemy_.current) ? "true" : "false");
 +  }
 +  json.append ("}");
@@ -1122,7 +1320,12 @@ index 0000000..fde3fc0
 +    retake_released_ = false;
 +    waiting_mask_ = 0;
 +    defuser_ = 0;
++    situation_time_ = 0.0f;
 +
++    for (auto &situation : situations_) {
++      situation.key = 0;
++      situation.stance = Stance::None;
++    }
 +    FindSites ();
 +
 +    if (cv_ai_events) {
@@ -1135,6 +1338,11 @@ index 0000000..fde3fc0
 +  }
 +  ++frames_;
 +  UpdateRotation ();
++
++  if (cv_ai_stance) {
++    ApplyStances ();
++    UpdateSituations ();
++  }
 +
 +  if (snapshot_time_ > 0.0f && snapshot_time_ <= game.Time ()) {
 +    snapshot_time_ = 0.0f;
@@ -1296,10 +1504,31 @@ index aa9e0f8..547a73b 100644
      noise.type = Noise::Footstep;
    }
 diff --git a/src/tasks.cpp b/src/tasks.cpp
-index 2222fca..e6fa4d9 100644
+index 2222fca..b7a12a0 100644
 --- a/src/tasks.cpp
 +++ b/src/tasks.cpp
-@@ -341,9 +341,53 @@ void Bot::CompleteTask () {
+@@ -155,6 +155,20 @@ void Bot::FilterTasks () {
+     seek_cover_desire = 0.0f;
+   }
+ 
++  // an order from outside replaces the own weighing of cover against pursuit
++  const auto stance = is_creature_ ? Stance::None : commander.GetStance (this);
++
++  if (stance != Stance::None) {
++    seek_cover_desire = stance == Stance::Retreat && cover_search_timer_.elapsed () && !enemy_.last_origin.empty () ? TaskPri::kSeekCover : 0.0f;
++
++    // the bomb and hostages are not carried into a chase
++    const bool chase = stance == Stance::Push && game.IsNullEntity (enemy_.current) && game.IsAliveEntity (enemy_.last) &&
++                       !enemy_.last_origin.empty () && !has_c4_ && !has_hostage_ && !is_vip_ && !is_using_grenade_ &&
++                       GetTaskId () != TaskId::EscapeFromBomb && current_node_index_ != graph.GetNearest (enemy_.last_origin);
++
++    hunt_enemy_desire = chase ? 87.0f : 0.0f; // less than planting and defusing
++  }
++
+   // blinded behavior
+   blinded_desire = !blind_.timer.elapsed () ? TaskPri::kBlind : 0.0f;
+ 
+@@ -341,9 +355,53 @@ void Bot::CompleteTask () {
    ClearSearchNodes ();
  }
  
@@ -1330,7 +1559,7 @@ index 2222fca..e6fa4d9 100644
 +
 +bool Bot::WaitForRetake () {
 +  // joint retake: stand still on the way to the bomb until the others caught up, fights go on as usual
-+  if (!commander.IsWaiting (this) || !game.IsNullEntity (enemy_.current)) {
++  if (!(commander.IsWaiting (this) || commander.IsHolding (this)) || !game.IsNullEntity (enemy_.current)) {
 +    return false;
 +  }
 +  move_to_goal_ = false;
@@ -1353,7 +1582,7 @@ index 2222fca..e6fa4d9 100644
    const int debug_goal = cv_debug_goal.As<int> ();
  
    // user forced a node as a goal?
-@@ -437,7 +481,7 @@ void Bot::TaskNormal () {
+@@ -437,7 +495,7 @@ void Bot::TaskNormal () {
      }
  
      // reached node is a camp node
@@ -1362,7 +1591,7 @@ index 2222fca..e6fa4d9 100644
        const bool allowed_camp_weapon =
          HasPrimaryWeapon () || HasShield () || (HasSecondaryWeapon () && !HasPrimaryWeapon () && num_friends_left_ > game.MaxClients () / 6);
  
-@@ -582,7 +626,9 @@ void Bot::TaskNormal () {
+@@ -582,7 +640,9 @@ void Bot::TaskNormal () {
      // remember index
      Task ()->data = dest_index;
  
@@ -1373,7 +1602,7 @@ index 2222fca..e6fa4d9 100644
  
      // override with fast path
      if (game.MapIs (MapFlags::Demolition) && game_state.IsBombPlanted ()) {
-@@ -602,7 +648,11 @@ void Bot::TaskNormal () {
+@@ -602,7 +662,11 @@ void Bot::TaskNormal () {
    }
    const float shift_speed = GetShiftSpeed ();
  
@@ -1386,7 +1615,7 @@ index 2222fca..e6fa4d9 100644
        rg.chance (ystl::max (25, Skill ())) && (heard_sound_timer_.less_than (6.0f) || has_flag (states_, Sense::HearingEnemy)) &&
        NumEnemiesNear (pev->origin, 1024.0f) >= 1 && !IsKnifeMode () && !game_state.IsBombPlanted ()) {
  
-@@ -671,6 +721,10 @@ void Bot::TaskSpraypaint () {
+@@ -671,6 +735,10 @@ void Bot::TaskSpraypaint () {
  void Bot::TaskHunt () {
    aim_flags_ |= AimFlags::Nav;
  
@@ -1397,7 +1626,7 @@ index 2222fca..e6fa4d9 100644
    // if we've got new enemy
    if (!game.IsNullEntity (enemy_.current) || game.IsNullEntity (enemy_.last)) {
  
-@@ -1103,6 +1157,10 @@ void Bot::TaskHide () {
+@@ -1103,6 +1171,10 @@ void Bot::TaskHide () {
  void Bot::TaskMoveTo () {
    aim_flags_ |= AimFlags::Nav;
  
@@ -1408,7 +1637,7 @@ index 2222fca..e6fa4d9 100644
    if (IsShieldDrawn ()) {
      buttons_.PressAttack2 ();
    }
-@@ -1207,7 +1265,8 @@ void Bot::TaskPlantBomb () {
+@@ -1207,7 +1279,8 @@ void Bot::TaskPlantBomb () {
  }
  
  void Bot::TaskDefuseBomb () {
