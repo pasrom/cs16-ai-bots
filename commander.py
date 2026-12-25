@@ -583,7 +583,8 @@ def main():
     ap.add_argument("--difficulty", type=int, default=2, help="bot skill 0-4")
     ap.add_argument("--seconds", type=float, default=0, help="stop after this time, 0 runs until quit")
     ap.add_argument("--speed", type=int, default=1, help="game seconds per real second, the tick rate grows with it")
-    ap.add_argument("--freezetime", type=int, default=5, help="seconds before a round goes live")
+    ap.add_argument("--freezetime", type=int,
+                    help="seconds before a round goes live, default 5, and 0 on aim, fy and awp maps")
     sources = ["llm", "policy", "random", "none"]
     ap.add_argument("--t", choices=sources, default="llm", help="captain of the terrorists")
     ap.add_argument("--ct", choices=sources, default="llm", help="captain of the counter-terrorists")
@@ -605,6 +606,8 @@ def main():
     ap.add_argument("--set", nargs=2, action="append", default=[], metavar=("CVAR", "VALUE"), help="console variable for the server, for comparisons")
     ap.add_argument("--quiet", action="store_true")
     args = ap.parse_args()
+    if args.freezetime is None:
+        args.freezetime = 0 if args.map.startswith(("aim_", "fy_", "awp_")) else 5
     args.stance = args.stance or ("jeff" if args.stance_team else "hold")
     args.stance_team = args.stance_team or "ct"
     if args.speed != 1 and (args.play or "llm" in (args.t, args.ct)):

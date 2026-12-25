@@ -141,7 +141,8 @@ does not touch a running game: `cp -Rc run play`.
 others the bots play without a plan, live decisions still work. A community map
 such as `awp_map` goes to `cstrike/maps` in `run/` and `play/`. YaPB offers node
 graphs for many maps at `https://yapb.jeefo.net/graph/NAME.graph`, they belong in
-`cstrike/addons/yapb/data/graph`.
+`cstrike/addons/yapb/data/graph`. On `aim_`, `fy_` and `awp_` maps a
+round goes live at once, `--freezetime SECONDS` changes that.
 
 ## Damage numbers
 
