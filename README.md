@@ -139,3 +139,9 @@ does not touch a running game: `cp -Rc run play`.
 
 `mp_show_damage 1` shows damage next to the crosshair: received in red with a
 minus sign, dealt in blue. `commander.py` turns it on.
+
+## License
+
+MIT, see `LICENSE`. The patches contain lines of the projects they change: YaPB
+(Unlicense) and ReGameDLL_CS (MIT). Counter-Strike and its content belong to
+Valve, this project is not affiliated with them.
