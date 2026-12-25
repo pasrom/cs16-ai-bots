@@ -82,6 +82,7 @@ orders are there when the round starts. A captain never sees the current plan of
 the enemy. Orders go through rcon on localhost. Without a plan the bots decide.
 
     python3 commander.py --play --port 27015       # join the match
+    python3 commander.py --play --port 27015 --team-size 6 --difficulty 4
     python3 commander.py --seconds 100             # bots only, no window
     python3 commander.py --seconds 100 --ct none   # only the terrorists are led
 

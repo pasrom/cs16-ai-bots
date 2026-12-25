@@ -519,7 +519,7 @@ class Commander:
         a = self.args
         common = ["./xash3d", "-game", "cstrike", "-dll", "dlls/yapb_arm64.dylib", "-dev", "1",
                   "-ip", "127.0.0.1", "-noip6", "-port", str(a.port),
-                  "+sv_lan", "1", "+maxplayers", "12", "+rcon_password", self.password,
+                  "+sv_lan", "1", "+maxplayers", str(max(12, 2 * a.team_size + 2)), "+rcon_password", self.password,
                   "+log", "on", "+mp_logecho", "1", "+yb_join_after_player", "0",
                   "+yb_quota_mode", "normal", "+yb_ai_events", "1", "+mp_show_damage", "1",
                   "+yb_difficulty", str(a.difficulty), "+mp_freezetime", str(a.freezetime)]
@@ -528,9 +528,9 @@ class Commander:
         common += [x for name, value in a.set for x in (f"+{name}", value)]
         common += ["-dedicated", "-nowriteconfig", "+sv_hibernate_when_empty", "0"]
         if a.play:
-            mode = ["+yb_quota", "9"]
+            mode = ["+yb_quota", str(2 * a.team_size - 1)]
         else:
-            mode = ["+yb_quota", "10", "+mp_roundtime", "2",
+            mode = ["+yb_quota", str(2 * a.team_size), "+mp_roundtime", "2",
                     "-sys_ticrate", str(100 * a.speed), "+sys_timescale", str(a.speed)]
         return common + mode + ["+map", a.map]
 
@@ -581,6 +581,7 @@ def main():
     ap.add_argument("--port", type=int, default=27100)
     ap.add_argument("--play", action="store_true", help="open the game window and join the match")
     ap.add_argument("--difficulty", type=int, default=2, help="bot skill 0-4")
+    ap.add_argument("--team-size", type=int, choices=range(1, 13), default=5, metavar="N", help="players per team, you included")
     ap.add_argument("--seconds", type=float, default=0, help="stop after this time, 0 runs until quit")
     ap.add_argument("--speed", type=int, default=1, help="game seconds per real second, the tick rate grows with it")
     ap.add_argument("--freezetime", type=int,
