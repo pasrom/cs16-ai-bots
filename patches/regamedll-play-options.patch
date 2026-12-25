@@ -1,32 +1,121 @@
+diff --git a/regamedll/dlls/cbase.cpp b/regamedll/dlls/cbase.cpp
+index e6edc87..4cdde20 100644
+--- a/regamedll/dlls/cbase.cpp
++++ b/regamedll/dlls/cbase.cpp
+@@ -36,7 +36,7 @@ DLL_FUNCTIONS gFunctionTable =
+ 	&SpectatorDisconnect,
+ 	&SpectatorThink,
+ 	&SysEngine_Error,
+-	&PM_Move,
++	&PM_MoveTeam,
+ 	&PM_Init,
+ 	&PM_FindTextureType,
+ 	&SetupVisibility,
+diff --git a/regamedll/dlls/client.cpp b/regamedll/dlls/client.cpp
+index daee11d..f272bdb 100644
+--- a/regamedll/dlls/client.cpp
++++ b/regamedll/dlls/client.cpp
+@@ -4539,6 +4539,44 @@ bool CheckEntityRecentlyInPVS(int clientnum, int entitynum, float currenttime)
+ 	return false;
+ }
+ 
++// Living players of one team walk through each other, bullets still hit
++static bool IsPassable(const edict_t *pMover, const edict_t *pOther)
++{
++	if (team_noblock.value == 0.0f || pMover == pOther)
++		return false;
++
++	CBasePlayer *pPlayer = CBasePlayer::Instance(const_cast<edict_t *>(pMover));
++	CBasePlayer *pMate = CBasePlayer::Instance(const_cast<edict_t *>(pOther));
++
++	return pPlayer && pMate && pPlayer->IsPlayer() && pMate->IsPlayer() && pPlayer->IsAlive() && pMate->IsAlive() &&
++		(pPlayer->m_iTeam == TERRORIST || pPlayer->m_iTeam == CT) && pPlayer->m_iTeam == pMate->m_iTeam;
++}
++
++// Leaves teammates out of the obstacles before the shared movement code runs
++void EXT_FUNC PM_MoveTeam(struct playermove_s *ppmove, int server)
++{
++	if (server && team_noblock.value != 0.0f)
++	{
++		const edict_t *pMover = INDEXENT(ppmove->player_index + 1);
++		int count = 0;
++
++		for (int i = 0; i < ppmove->numphysent; i++)
++		{
++			const physent_t &other = ppmove->physents[i];
++
++			if (i > 0 && other.player && other.info >= 1 && other.info <= gpGlobals->maxClients && IsPassable(pMover, INDEXENT(other.info)))
++				continue;
++
++			if (count != i)
++				ppmove->physents[count] = other;
++
++			count++;
++		}
++		ppmove->numphysent = count;
++	}
++	PM_Move(ppmove, server);
++}
++
+ BOOL EXT_FUNC AddToFullPack(struct entity_state_s *state, int e, edict_t *ent, edict_t *host, int hostflags, BOOL player, unsigned char *pSet)
+ {
+ 	if (ent != host)
+@@ -4658,6 +4696,11 @@ BOOL EXT_FUNC AddToFullPack(struct entity_state_s *state, int e, edict_t *ent, e
+ 
+ 	state->scale = ent->v.scale;
+ 	state->solid = ent->v.solid;
++
++	// the client predicts the own movement and has to ignore the same players
++	if (player && IsPassable(host, ent))
++		state->solid = SOLID_NOT;
++
+ 	state->colormap = ent->v.colormap;
+ 	state->movetype = ent->v.movetype;
+ 	state->sequence = ent->v.sequence;
+diff --git a/regamedll/dlls/client.h b/regamedll/dlls/client.h
+index 2682778..2be55a3 100644
+--- a/regamedll/dlls/client.h
++++ b/regamedll/dlls/client.h
+@@ -181,6 +181,7 @@ void ResetPlayerPVS(edict_t *client, int clientnum);
+ bool CheckPlayerPVSLeafChanged(edict_t *client, int clientnum);
+ void MarkEntityInPVS(int clientnum, int entitynum, float time, bool inpvs);
+ bool CheckEntityRecentlyInPVS(int clientnum, int entitynum, float currenttime);
++void PM_MoveTeam(struct playermove_s *ppmove, int server);
+ BOOL AddToFullPack(struct entity_state_s *state, int e, edict_t *ent, edict_t *host, int hostflags, BOOL player, unsigned char *pSet);
+ void CreateBaseline(int player, int eindex, struct entity_state_s *baseline, edict_t *entity, int playermodelindex, Vector player_mins, Vector player_maxs);
+ void Entity_FieldInit(struct delta_s *pFields);
 diff --git a/regamedll/dlls/game.cpp b/regamedll/dlls/game.cpp
-index 7f3e810..96015a7 100644
+index 7f3e810..a26308d 100644
 --- a/regamedll/dlls/game.cpp
 +++ b/regamedll/dlls/game.cpp
-@@ -25,6 +25,7 @@ cvar_t friendlyfire          = { "mp_friendlyfire", "0", FCVAR_SERVER, 0.0f, nul
+@@ -25,6 +25,8 @@ cvar_t friendlyfire          = { "mp_friendlyfire", "0", FCVAR_SERVER, 0.0f, nul
  cvar_t infiniteAmmo          = { "mp_infinite_ammo", "0", FCVAR_SERVER, 0.0f, nullptr };
  cvar_t infiniteGrenades      = { "mp_infinite_grenades", "0", FCVAR_SERVER, 0.0f, nullptr };
  cvar_t allowmonsters         = { "mp_allowmonsters", "0", FCVAR_SERVER, 0.0f, nullptr };
 +cvar_t show_damage           = { "mp_show_damage", "0", 0, 0.0f, nullptr };
++cvar_t team_noblock          = { "mp_team_noblock", "0", 0, 0.0f, nullptr };
  cvar_t roundtime             = { "mp_roundtime", "5", FCVAR_SERVER, 0.0f, nullptr };
  cvar_t buytime               = { "mp_buytime", "1.5", FCVAR_SERVER, 0.0f, nullptr };
  cvar_t freezetime            = { "mp_freezetime", "6", FCVAR_SERVER, 0.0f, nullptr };
-@@ -292,6 +293,7 @@ void EXT_FUNC GameDLLInit()
+@@ -292,6 +294,8 @@ void EXT_FUNC GameDLLInit()
  	CVAR_REGISTER(&allowmonsters);
  #endif
  
 +	CVAR_REGISTER(&show_damage);
++	CVAR_REGISTER(&team_noblock);
  	CVAR_REGISTER(&roundtime);
  	CVAR_REGISTER(&buytime);
  	CVAR_REGISTER(&freezetime);
 diff --git a/regamedll/dlls/game.h b/regamedll/dlls/game.h
-index 32e6ae0..02e2c60 100644
+index 32e6ae0..7ec518a 100644
 --- a/regamedll/dlls/game.h
 +++ b/regamedll/dlls/game.h
-@@ -63,6 +63,7 @@ extern cvar_t friendlyfire;
+@@ -63,6 +63,8 @@ extern cvar_t friendlyfire;
  extern cvar_t infiniteAmmo;
  extern cvar_t infiniteGrenades;
  extern cvar_t allowmonsters;
 +extern cvar_t show_damage;
++extern cvar_t team_noblock;
  extern cvar_t roundtime;
  extern cvar_t buytime;
  extern cvar_t freezetime;

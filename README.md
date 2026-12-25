@@ -17,7 +17,7 @@ Sources live in `third_party/`, build output in `build/`, the playable tree in
 2. Inside `third_party/cs16-client/3rdparty/yapb`, apply from `patches/` with
    `git apply`, in this order: `yapb-macos-min-version.patch`,
    `yapb-macos-exit-crash.patch`, `yapb-ai-commander.patch`.
-   Then apply `regamedll-show-damage.patch` inside
+   Then apply `regamedll-play-options.patch` inside
    `third_party/cs16-client/3rdparty/ReGameDLL_CS`.
 3. Unpack `xash3d-fwgs-apple-arm64.tar.xz` from the `continuous` release of
    https://github.com/FWGS/xash3d-fwgs into `run/`.
@@ -67,6 +67,9 @@ Sources live in `third_party/`, build output in `build/`, the playable tree in
   (74 matches each). On de_inferno and de_train (40 matches each) the gain was
   only visible after a plant: +5.4 points averaged over both maps, 95 % interval
   +0.8 to +10.4.
+- `yb_ai_arm`: on maps with weapons on the ground, bots of these teams (0 none, 1
+  terrorists, 2 counter-terrorists, 3 both, default) first take the closest free
+  primary weapon. The event `armed` counts them 3 seconds into the round.
 - `yb_ai_stance`: bots of these teams (0 none, default, 1 terrorists, 2
   counter-terrorists, 3 both) report a `situation` when they see or hear an enemy.
   `yb_ai_stance_set "bot:number:stance ..."` answers it with 1 hold, 2 push or
@@ -149,6 +152,13 @@ round goes live at once, `--freezetime SECONDS` changes that.
 
 `mp_show_damage 1` shows damage next to the crosshair: received in red with a
 minus sign, dealt in blue. `commander.py` turns it on.
+
+## Walking through teammates
+
+`mp_team_noblock 1` lets living players of one team walk through each other, so
+nobody gets stuck in a doorway. Enemies still block and bullets hit as before.
+Standing on a teammate to climb is not possible then. `commander.py` turns it on,
+`--set mp_team_noblock 0 --set yb_has_team_semiclip 0` turns it off.
 
 ## License
 

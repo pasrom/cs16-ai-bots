@@ -380,7 +380,7 @@ class Commander:
             bots = {t: sum(p["team"] == t and not p["human"] for p in players) for t in ("T", "CT")}
             self.current = {"plan": {"T": None, "CT": None}, "text": {"T": "no order", "CT": "no order"},
                             "bots": bots, "attacked": "", "target": "", "reached": "", "planted": False, "contacts": {},
-                            "focus": 0, "near": None, "fps": 0, "detail": [], "fake_over": False, "rifles": {}, "players": players, "bought": {}, "rotations": [], "kills": [], "retake": None, "started": time.monotonic()}
+                            "focus": 0, "near": None, "fps": 0, "detail": [], "fake_over": False, "rifles": {}, "armed": {}, "players": players, "bought": {}, "rotations": [], "kills": [], "retake": None, "started": time.monotonic()}
             for team in ("T", "CT"):
                 led = self.sources[team] != "none" and len(self.labels) == 2 and bots[team]
                 if not led:
@@ -426,7 +426,7 @@ class Commander:
         if self.args.record:
             row = {"map": self.map, "round": self.round, "sources": self.sources, "plan": r["plan"],
                    "winner": r["winner"], "how": r["how"], "planted": r["planted"], "attacked": r["attacked"], "near": r["near"], "fps": r["fps"], "detail": r["detail"],
-                   "target": r["target"], "reached": r["reached"], "alive": r["alive"], "bots": r["bots"], "rifles": r["rifles"],
+                   "target": r["target"], "reached": r["reached"], "alive": r["alive"], "bots": r["bots"], "rifles": r["rifles"], "armed": r["armed"],
                    "rules": self.rules, "bought": r["bought"], "rotations": r["rotations"], "kills": r["kills"], "retake": r["retake"], "stances": stances, "set": self.args.set,
                    "money": {t: [p["money"] for p in r["players"] if p["team"] == t] for t in ("T", "CT")},
                    "seconds": r["seconds"], "speed": self.args.speed, "tag": self.args.tag}
@@ -454,6 +454,9 @@ class Commander:
         elif self.current and kind == "loadout":
             self.current["rifles"][event["team"]] = event["primaries"]
             self.say(f"{event['team']} loadout: {event['primaries']} of {event['alive']} with primary weapon, money left {event['money']}")
+        elif self.current and kind == "armed":
+            self.current["armed"][event["team"]] = [event["primaries"], event["alive"]]
+            self.say(f"{event['team']} after 3s: {event['primaries']} of {event['alive']} with primary weapon")
         elif self.current and kind == "defence":
             self.current["near"] = event["near"]
             self.current["fps"] = event["fps"]
@@ -522,6 +525,7 @@ class Commander:
                   "+sv_lan", "1", "+maxplayers", str(max(12, 2 * a.team_size + 2)), "+rcon_password", self.password,
                   "+log", "on", "+mp_logecho", "1", "+yb_join_after_player", "0",
                   "+yb_quota_mode", "normal", "+yb_ai_events", "1", "+mp_show_damage", "1",
+                  "+mp_team_noblock", "1", "+yb_has_team_semiclip", "1",
                   "+yb_difficulty", str(a.difficulty), "+mp_freezetime", str(a.freezetime)]
         common += ["+yb_ai_stance", str(STANCES[a.stance_team])]
         # bots do not count as players, without them the server would run at 20 frames per second
